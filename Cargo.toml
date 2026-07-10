@@ -1,0 +1,20 @@
+[workspace]
+members = ["whispr-core", "whispr"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.dev]
+debug = "limited"
+split-debuginfo = "unpacked"
+
+[profile.dev.package]
+gpui = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
+smol = { opt-level = 3 }
+
+[profile.release]
+lto = true

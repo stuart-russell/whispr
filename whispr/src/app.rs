@@ -1,0 +1,1035 @@
+use gpui::{prelude::FluentBuilder, InteractiveElement as _, Size as GpuiSize, *};
+use gpui_component::{
+    avatar::Avatar,
+    badge::Badge,
+    button::Button,
+    button::ButtonVariants,
+    input::{Input, InputEvent, InputState},
+    resizable::{h_resizable, resizable_panel},
+    scroll::ScrollableElement,
+    scroll::ScrollbarHandle,
+    spinner::Spinner,
+    text::TextView,
+    tooltip::Tooltip,
+    v_virtual_list,
+    VirtualListScrollHandle,
+    *,
+};
+use std::{collections::HashMap, rc::Rc, sync::Arc};
+use whispr_core::model::EchoModel;
+use whispr_core::session::SessionStore;
+
+// Catppuccin Mocha palette
+const BASE: u32 = 0x1E1E2E;
+const SURFACE0: u32 = 0x313244;
+const SURFACE1: u32 = 0x45475A;
+const SURFACE2: u32 = 0x585B70;
+const TEXT: u32 = 0xCDD6F4;
+const SUBTEXT: u32 = 0xA6ADC8;
+const CRUST: u32 = 0x181825;
+const RED: u32 = 0xF38BA8;
+
+/// Root view.
+pub struct WhisprApp {
+    model: Arc<EchoModel>,
+    session_store: Arc<SessionStore>,
+    // Login form state
+    login_identifier_input: Entity<InputState>,
+    password_input: Entity<InputState>,
+    is_registering: bool,
+    display_name_input: Entity<InputState>,
+    error_message: Option<String>,
+    is_loading: bool,
+    // Flow state
+    auto_restore_attempted: bool,
+    show_login: bool,
+    last_display_name: Option<String>,
+    // Chat state
+    composer_input: Entity<InputState>,
+    editing_message_id: Option<String>,
+    // Message list
+    message_scroll_handle: VirtualListScrollHandle,
+    message_item_sizes: Rc<Vec<GpuiSize<Pixels>>>,
+    prev_message_count: HashMap<String, usize>,
+    jump_to_bottom: bool,
+    // Quick switcher
+    show_quick_switcher: bool,
+    quick_switcher_input: Entity<InputState>,
+}
+
+impl WhisprApp {
+    pub fn new(
+        model: Arc<EchoModel>,
+        session_store: Arc<SessionStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let login_identifier_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Username or email"));
+        let password_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Password").masked(true));
+        let display_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Display name"));
+        let composer_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Message #general")
+                .multi_line(true)
+                .submit_on_enter(true)
+        });
+        let quick_switcher_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search channels..."));
+
+        // Send message on Enter (submit_on_enter means plain Enter emits PressEnter
+        // without inserting a newline; Shift+Enter inserts a newline).
+        cx.subscribe_in(
+            &composer_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.send_message(window, cx);
+                }
+            },
+        )
+        .detach();
+
+        Self {
+            model,
+            session_store,
+            login_identifier_input,
+            password_input,
+            is_registering: false,
+            display_name_input,
+            error_message: None,
+            is_loading: false,
+            auto_restore_attempted: false,
+            show_login: true,
+            last_display_name: None,
+            composer_input,
+            editing_message_id: None,
+            message_scroll_handle: VirtualListScrollHandle::new(),
+            message_item_sizes: Rc::new(Vec::new()),
+            prev_message_count: HashMap::new(),
+            jump_to_bottom: false,
+            show_quick_switcher: false,
+            quick_switcher_input,
+        }
+    }
+
+    fn try_auto_restore(&mut self, cx: &mut Context<Self>) {
+        let store = self.session_store.clone();
+        let model = self.model.clone();
+        cx.spawn(async move |this, cx| {
+            let session = store.restore();
+            let ok = match session {
+                Ok(Some(session)) => {
+                    let display_name = session.display_name.clone();
+                    let token = session.token.clone();
+                    let identity_id = session.identity_id.clone();
+                    model.restore_session(&token, &identity_id);
+                    match model.connect().await {
+                        Ok(()) => {
+                            this.update(cx, |this, cx| {
+                                this.last_display_name = Some(display_name);
+                                cx.notify();
+                            })
+                            .ok();
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                }
+                Ok(None) => false,
+                Err(_) => false,
+            };
+
+            this.update(cx, |this, cx| {
+                this.auto_restore_attempted = true;
+                if ok {
+                    this.show_login = false;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+impl Render for WhisprApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.auto_restore_attempted {
+            self.try_auto_restore(cx);
+            self.render_loading().into_any_element()
+        } else if self.show_login {
+            self.render_login(window, cx).into_any_element()
+        } else {
+            self.render_main_layout(window, cx).into_any_element()
+        }
+    }
+}
+
+// ── Loading screen ───────────────────────────────────────────────────
+
+impl WhisprApp {
+    fn render_loading(&self) -> impl IntoElement {
+        div()
+            .v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .bg(rgb(BASE))
+            .child(Spinner::new().large().color(gpui::blue()))
+    }
+}
+
+// ── Login sheet ──────────────────────────────────────────────────────
+
+impl WhisprApp {
+    fn render_login(&self, _window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak_self = cx.entity().downgrade();
+
+        let form = div()
+            .v_flex()
+            .w(px(380.0))
+            .p_5()
+            .gap_4()
+            .bg(rgb(SURFACE0))
+            .rounded_lg()
+            .shadow_lg()
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(TEXT))
+                    .mb_1()
+                    .child("Welcome to Whispr"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(SUBTEXT))
+                    .mb_1()
+                    .child("Connect to your Echo server"),
+            );
+
+        // Username
+        let form = form.child(
+            div()
+                .v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(SUBTEXT))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Username or email"),
+                )
+                .child(Input::new(&self.login_identifier_input)),
+        );
+
+        // Display name (register only)
+        let form = if self.is_registering {
+            form.child(
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(SUBTEXT))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Display name"),
+                    )
+                    .child(Input::new(&self.display_name_input)),
+            )
+        } else {
+            form
+        };
+
+        // Password
+        let form = form.child(
+            div()
+                .v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(SUBTEXT))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Password"),
+                )
+                .child(Input::new(&self.password_input).mask_toggle()),
+        );
+
+        // Error message
+        let form = if let Some(ref err) = self.error_message {
+            form.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(RED))
+                    .p_2()
+                    .bg(rgba(0xF38BA8))
+                    .rounded_md()
+                    .child(err.clone()),
+            )
+        } else {
+            form
+        };
+
+        // Submit button
+        let button_label = if self.is_registering {
+            "Create Account"
+        } else {
+            "Connect to Echo"
+        };
+
+        let form = form.child(
+            Button::new("login-btn")
+                .primary()
+                .label(button_label)
+                .w_full()
+                .disabled(self.is_loading)
+                .on_click({
+                    let this = weak_self.clone();
+                    move |_event, _window, cx| {
+                        if let Some(view) = this.upgrade() {
+                            view.update(cx, |this, cx| {
+                                this.do_login(cx);
+                            });
+                        }
+                    }
+                }),
+        );
+
+        // Demo: skip login for testing
+        let form = form.child(
+            div()
+                .h(px(1.0))
+                .bg(rgb(SURFACE2))
+                .my_1(),
+        );
+        let form = form.child(
+            Button::new("demo-btn")
+                .label("Continue without server (demo)")
+                .w_full()
+                .on_click({
+                    let this = weak_self.clone();
+                    move |_event, _window, cx| {
+                        if let Some(view) = this.upgrade() {
+                            view.update(cx, |this, cx| {
+                                this.show_login = false;
+                                cx.notify();
+                            });
+                        }
+                    }
+                }),
+        );
+
+        // Toggle register/login
+        let toggle_text = if self.is_registering {
+            "Already have an account? Login"
+        } else {
+            "Don't have an account? Register"
+        };
+        let form = form.child(
+            Button::new("toggle-register")
+                .link()
+                .label(toggle_text)
+                .on_click({
+                    let this = weak_self.clone();
+                    move |_event, _window, cx| {
+                        if let Some(view) = this.upgrade() {
+                            view.update(cx, |this, cx| {
+                                this.is_registering = !this.is_registering;
+                                this.error_message = None;
+                                cx.notify();
+                            });
+                        }
+                    }
+                }),
+        );
+
+        div()
+            .v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .bg(rgb(BASE))
+            .child(form)
+    }
+
+    fn do_login(&mut self, cx: &mut Context<Self>) {
+        let login_identifier = self.login_identifier_input.read(cx).value().to_string();
+        let password = self.password_input.read(cx).value().to_string();
+        let is_registering = self.is_registering;
+        let model = self.model.clone();
+        let store = self.session_store.clone();
+
+        self.is_loading = true;
+        self.error_message = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = if is_registering {
+                let reg = model.register(&login_identifier, &password).await;
+                match reg {
+                    Ok(()) => model.login(&login_identifier, &password).await,
+                    Err(e) => Err(e),
+                }
+            } else {
+                model.login(&login_identifier, &password).await
+            };
+
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        if let Some(ref session) = this.model.session() {
+                            let _ = store.store(session);
+                            this.last_display_name = Some(session.display_name.clone());
+                        }
+                        this.show_login = false;
+                        this.is_loading = false;
+                        this.error_message = None;
+                    }
+                    Err(e) => {
+                        this.is_loading = false;
+                        this.error_message = Some(format!("{}: {}", e.code, e.message));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+// ── Main layout (4-panel, with navigation) ──────────────────────────
+
+impl WhisprApp {
+    fn render_main_layout(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let channel_id = self.model.active_channel_id().unwrap_or_else(|| "general".into());
+        let channel_name = format!("#{channel_id}");
+
+        // Update composer placeholder to reflect active channel
+        self.composer_input.update(cx, |state, cx| {
+            state.set_placeholder(format!("Message {channel_name}"), window, cx);
+        });
+
+        let layout = div()
+            .size_full()
+            .bg(rgb(BASE))
+            .text_color(rgb(TEXT))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // Escape: mark channel read
+                if event.keystroke.key.as_str() == "escape" {
+                    let channel_id = this
+                        .model
+                        .active_channel_id()
+                        .unwrap_or_else(|| "general".into());
+                    this.model.mark_channel_read(&channel_id);
+                    cx.notify();
+                }
+                // Up: edit last message (only when composer is focused and empty)
+                if event.keystroke.key.as_str() == "up"
+                    && this.composer_input.read(cx).value().is_empty()
+                    && this
+                        .composer_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                {
+                    this.edit_last_message(window, cx);
+                }
+                // Ctrl+K / Cmd+K: quick switcher
+                if event.keystroke.key.as_str() == "k"
+                    && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+                {
+                    this.show_quick_switcher = true;
+                    this.quick_switcher_input
+                        .update(cx, |state, cx| state.focus(window, cx));
+                    cx.notify();
+                }
+            }))
+            .child(
+                h_resizable("main-layout")
+                    .child(
+                        resizable_panel()
+                            .size(px(56.0))
+                            .size_range(px(48.)..px(72.))
+                            .flex_none()
+                            .child(self.render_guild_sidebar(cx))
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(px(220.0))
+                            .size_range(px(150.)..px(350.))
+                            .flex_none()
+                            .child(self.render_channel_list(cx))
+                    )
+                    .child(
+                        resizable_panel()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .bg(rgb(SURFACE0))
+                                    .child(self.render_message_list(window, cx))
+                                    .child(self.render_composer(&channel_name, cx, window)),
+                            )
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(px(220.0))
+                            .size_range(px(150.)..px(350.))
+                            .flex_none()
+                            .child(self.render_member_list())
+                    )
+            );
+
+        // Quick switcher dialog overlay
+        if self.show_quick_switcher {
+            layout
+                .child(self.render_quick_switcher(window, cx))
+                .into_any_element()
+        } else {
+            layout.into_any_element()
+        }
+    }
+
+    fn render_message_list(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let channel_id = self
+            .model
+            .active_channel_id()
+            .unwrap_or_else(|| "general".into());
+        let messages = self.model.messages_for(&channel_id);
+
+        if messages.is_empty() {
+            return div()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .overflow_y_scrollbar()
+                .child(
+                    div()
+                        .text_color(rgb(SUBTEXT))
+                        .child("No messages yet. Type below to start chatting."),
+                )
+                .into_any_element();
+        }
+
+        // Detect new messages and auto-scroll if already at bottom
+        let prev_count = self
+            .prev_message_count
+            .get(&channel_id)
+            .copied()
+            .unwrap_or(0);
+        if messages.len() > prev_count {
+            // Check if we're at the bottom (offset near end of content)
+            let offset = self.message_scroll_handle.offset();
+            let content_size = self.message_scroll_handle.content_size();
+            // Approximate: if content fits in view or user hasn't scrolled up
+            if content_size.height.is_zero()
+                || offset.y.abs()
+                    < (content_size.height + px(10.0)).max(px(50.0))
+            {
+                self.message_scroll_handle.scroll_to_bottom();
+                self.jump_to_bottom = false;
+            } else {
+                // User is scrolled up — show jump-to-bottom indicator
+                self.jump_to_bottom = true;
+            }
+        }
+        self.prev_message_count
+            .insert(channel_id.clone(), messages.len());
+
+        // Estimate item sizes from content
+        let item_sizes: Vec<GpuiSize<Pixels>> = messages
+            .iter()
+            .map(|msg| {
+                let line_count = msg.content.lines().count().max(1) as f32;
+                let estimated_height = px(48.0 + line_count * 18.0);
+                size(px(0.), estimated_height) // width is ignored by v_virtual_list
+            })
+            .collect();
+        self.message_item_sizes = Rc::new(item_sizes);
+
+        let scroll_handle = self.message_scroll_handle.clone();
+        let jump_to_bottom = self.jump_to_bottom;
+
+        div()
+            .flex_1()
+            .relative()
+            .child(
+                v_virtual_list(
+                    cx.entity().clone(),
+                    "message-list",
+                    self.message_item_sizes.clone(),
+                    move |this, visible_range, _window, _cx| {
+                        let ch_id = this
+                            .model
+                            .active_channel_id()
+                            .unwrap_or_else(|| "general".into());
+                        let msgs = this.model.messages_for(&ch_id);
+
+                        visible_range
+                            .map(|ix| {
+                                msgs.get(ix).map(|msg| {
+                                    let author = msg.author_identity_id.clone();
+                                    let is_deleted = msg.deleted;
+
+                                    div()
+                                        .id(format!("msg-{ix}"))
+                                        .py_2()
+                                        .px_3()
+                                        .rounded_md()
+                                        .hover(|style| style.bg(rgba(0x45475A)))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .gap_2()
+                                                .items_baseline()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(TEXT))
+                                                        .child(author),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(SUBTEXT))
+                                                        .child("now"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .mt_1()
+                                                .child(if is_deleted {
+                                                    div()
+                                                        .text_color(rgb(SUBTEXT))
+                                                        .child("[message deleted]")
+                                                        .into_any_element()
+                                                } else {
+                                                    TextView::markdown(
+                                                        format!("msg-md-{ix}"),
+                                                        msg.content.clone(),
+                                                    )
+                                                    .into_any_element()
+                                                }),
+                                        )
+                                        .into_any_element()
+                                })
+                            })
+                            .flatten()
+                            .collect()
+                    },
+                )
+                .track_scroll(&scroll_handle)
+                .p_4(),
+            )
+            .when(jump_to_bottom, |parent| {
+                parent.child(
+                    div()
+                        .absolute()
+                        .bottom(px(12.0))
+                        .right(px(4.0))
+                        .child(
+                            Button::new("jump-to-bottom")
+                                .primary()
+                                .label("↓ Jump to bottom")
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _window, cx| {
+                                        this.message_scroll_handle
+                                            .scroll_to_bottom();
+                                        this.jump_to_bottom = false;
+                                        cx.notify();
+                                    },
+                                )),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_composer(
+        &self,
+        _channel_name: &str,
+        cx: &mut Context<Self>,
+        _window: &mut Window,
+    ) -> impl IntoElement {
+        let text = self.composer_input.read(cx).value().to_string();
+        let text_for_button = text.clone();
+        let is_editing = self.editing_message_id.is_some();
+
+        div()
+            .h(px(80.0))
+            .px_4()
+            .py_2()
+            .flex()
+            .flex_row()
+            .items_end()
+            .gap_2()
+            .bg(rgb(BASE))
+            .border_t_1()
+            .border_color(rgb(SURFACE1))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .child(
+                        Input::new(&self.composer_input)
+                            .appearance(false)
+                            .h_full(),
+                    ),
+            )
+            .child(
+                div()
+                    .pb_1()
+                    .child(
+                        Button::new("send")
+                            .primary()
+                            .label(if is_editing { "Save" } else { "Send" })
+                            .disabled(text_for_button.trim().is_empty())
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.send_message(window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+
+        // Clear the composer
+        self.composer_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+
+        // If editing, send edit; otherwise send new message
+        if let Some(message_id) = self.editing_message_id.take() {
+            let model = self.model.clone();
+            cx.spawn(async move |_this, _cx| {
+                let _ = model.edit_message(&message_id, &text).await;
+            })
+            .detach();
+        } else {
+            let model = self.model.clone();
+            cx.spawn(async move |_this, _cx| {
+                let channel_id = model
+                    .active_channel_id()
+                    .unwrap_or_else(|| "general".into());
+                let _ = model.send_message(&channel_id, &text).await;
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// Prefill the composer with the last message sent by the current user
+    /// for editing. Triggered by the Up arrow key.
+    fn edit_last_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let channel_id = self
+            .model
+            .active_channel_id()
+            .unwrap_or_else(|| "general".into());
+        if let Some((message_id, content)) = self.model.last_own_message(&channel_id) {
+            self.editing_message_id = Some(message_id);
+            self.composer_input
+                .update(cx, |state, cx| state.set_value(content, window, cx));
+            cx.notify();
+        }
+    }
+
+    // ── Quick switcher ──────────────────────────────────────────────
+
+    fn render_quick_switcher(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let weak_self = cx.entity().downgrade();
+        let query = self.quick_switcher_input.read(cx).value().to_string();
+
+        // Filter channels by query
+        let guild_id = self.model.active_guild_id();
+        let channels = guild_id
+            .as_ref()
+            .map(|g| self.model.channels_for(g))
+            .unwrap_or_default();
+        let filtered: Vec<_> = channels
+            .iter()
+            .filter(|ch| ch.name.to_lowercase().contains(&query.to_lowercase()))
+            .collect();
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(0x000000))
+            .opacity(0.5_f32)
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(80.0))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _window, cx| {
+                // Click outside closes the switcher
+                this.show_quick_switcher = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(480.0))
+                    .max_h(px(400.0))
+                    .bg(rgb(SURFACE0))
+                    .rounded_lg()
+                    .shadow_lg()
+                    .v_flex()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        // Prevent click inside dialog from closing
+                    })
+                    .child(
+                        div()
+                            .p_3()
+                            .border_b_1()
+                            .border_color(rgb(SURFACE1))
+                            .child(Input::new(&self.quick_switcher_input)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_y_scrollbar()
+                            .p_2()
+                            .v_flex()
+                            .gap_1()
+                            .children(filtered.iter().map(|ch| {
+                                let ch_id = ch.channel_id.clone();
+                                let ch_name = ch.name.clone();
+                                let this = weak_self.clone();
+
+                                Button::new(format!("qs-{ch_id}"))
+                                    .link()
+                                    .label(format!("# {ch_name}"))
+                                    .w_full()
+                                    .on_click(move |_event, window, cx| {
+                                        if let Some(view) = this.upgrade() {
+                                            view.update(cx, |this, cx| {
+                                                this.model
+                                                    .set_active_channel(Some(ch_id.clone()));
+                                                this.show_quick_switcher = false;
+                                                // Clear search
+                                                this.quick_switcher_input.update(cx, |state, cx| {
+                                                    state.set_value("", window, cx)
+                                                });
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                            })),
+                    ),
+            )
+    }
+
+    // ── Panel helpers ───────────────────────────────────────────────
+
+    fn render_guild_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let guilds = self.model.guilds();
+        let weak_self = cx.entity().downgrade();
+        let is_empty = guilds.is_empty();
+
+        div()
+            .w(px(56.0))
+            .h_full()
+            .bg(rgb(CRUST))
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt_3()
+            .gap_2()
+            .border_r_1()
+            .border_color(rgb(SURFACE0))
+            .children(
+                guilds.iter().map(move |guild| {
+                    let id = guild.guild_id.clone();
+                    let name = guild.name.clone();
+                    let this = weak_self.clone();
+
+                    div()
+                        .id(format!("guild-{id}"))
+                        .child(
+                            Avatar::new()
+                                .name(&name)
+                                .with_size(px(40.0))
+                        )
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(name.as_str()).build(window, cx)
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
+                            if let Some(view) = this.upgrade() {
+                                view.update(cx, |this, cx| {
+                                    this.model.set_active_guild(Some(id.clone()));
+                                    cx.notify();
+                                });
+                            }
+                        })
+                }),
+            )
+            .child(if is_empty {
+                div()
+                    .text_xs()
+                    .text_color(rgb(SUBTEXT))
+                    .pt_2()
+                    .child("No guilds")
+            } else {
+                div()
+            })
+    }
+
+    fn render_channel_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let guild_id = self.model.active_guild_id();
+        let channels = guild_id
+            .as_ref()
+            .map(|g| self.model.channels_for(g))
+            .unwrap_or_default();
+        let weak_self = cx.entity().downgrade();
+
+        let guild_label = guild_id
+            .as_deref()
+            .map(|g| {
+                self.model
+                    .guilds()
+                    .iter()
+                    .find(|g2| g2.guild_id == g)
+                    .map(|g2| g2.name.clone())
+                    .unwrap_or_else(|| g.to_string())
+            })
+            .unwrap_or_else(|| "Select a guild".to_string());
+
+        div()
+            .w(px(220.0))
+            .h_full()
+            .bg(rgb(BASE))
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(rgb(SURFACE0))
+            .child(
+                div()
+                    .px_3()
+                    .pt_4()
+                    .pb_2()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(TEXT))
+                    .child(guild_label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_y_scrollbar()
+                    .px_2()
+                    .children(channels.iter().map(move |ch| {
+                        let ch_id = ch.channel_id.clone();
+                        let name = ch.name.clone();
+                        let topic = ch.topic.clone();
+                        let this = weak_self.clone();
+
+                        Button::new(format!("ch-{ch_id}"))
+                            .link()
+                            .label(format!("# {name}"))
+                            .w_full()
+                            .tooltip(if topic.is_empty() { name.clone() } else { topic })
+                            .on_click(move |_event, _window, cx| {
+                                if let Some(view) = this.upgrade() {
+                                    view.update(cx, |this, cx| {
+                                        this.model.set_active_channel(Some(ch_id.clone()));
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                    })),
+            )
+    }
+
+    fn render_member_list(&self) -> impl IntoElement {
+        let guild_id = self.model.active_guild_id();
+        let personas = guild_id
+            .as_ref()
+            .map(|g| self.model.personas_for(g))
+            .unwrap_or_default();
+
+        div()
+            .w(px(220.0))
+            .h_full()
+            .bg(rgb(BASE))
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(rgb(SURFACE0))
+            .child(
+                div()
+                    .px_3()
+                    .pt_4()
+                    .pb_2()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(TEXT))
+                    .child("Members"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_y_scrollbar()
+                    .px_2()
+                    .children(personas.iter().map(|p| {
+                        let name = p.display_name.clone();
+                        let presence = self.model.presence_of(&p.identity_id);
+                        let badge_color = match presence {
+                            Some(0) => gpui::green(),   // Online
+                            Some(1) => gpui::yellow(),  // Idle
+                            Some(2) => gpui::red(),     // DND
+                            _ => gpui::Hsla::default(), // Offline (gray default)
+                        };
+
+                        div()
+                            .px_3()
+                            .py_1()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Badge::new()
+                                    .dot()
+                                    .color(badge_color)
+                                    .child(Avatar::new().name(&name).small())
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(SUBTEXT))
+                                    .child(name),
+                            )
+                    })),
+            )
+    }
+
+}
