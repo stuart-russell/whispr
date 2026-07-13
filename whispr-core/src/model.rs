@@ -15,9 +15,11 @@ pub struct CoreModel {
     cache: Option<MessageCache>,
     guilds: RefCell<Vec<Guild>>,
     channels: RefCell<HashMap<String, Vec<Channel>>>,
+    dm_channels: RefCell<Vec<Channel>>,
     messages: RefCell<HashMap<String, Vec<Message>>>,
     personas: RefCell<HashMap<String, Vec<Persona>>>,
     presence: RefCell<HashMap<String, i32>>,
+    reactions: RefCell<HashMap<String, Vec<Reaction>>>,
     // TODO(Phase 5): Remove — moves to AppModel projection
     active_guild_id: RefCell<Option<String>>,
     active_channel_id: RefCell<Option<String>>,
@@ -31,9 +33,11 @@ impl CoreModel {
             cache: None,
             guilds: RefCell::new(Vec::new()),
             channels: RefCell::new(HashMap::new()),
+            dm_channels: RefCell::new(Vec::new()),
             messages: RefCell::new(HashMap::new()),
             personas: RefCell::new(HashMap::new()),
             presence: RefCell::new(HashMap::new()),
+            reactions: RefCell::new(HashMap::new()),
             active_guild_id: RefCell::new(None),
             active_channel_id: RefCell::new(None),
         }
@@ -258,6 +262,19 @@ impl CoreModel {
         self.channels.borrow().get(guild_id).cloned().unwrap_or_default()
     }
 
+    /// Return all known DM channels.
+    pub fn dm_channels(&self) -> Vec<Channel> {
+        self.dm_channels.borrow().clone()
+    }
+
+    /// Add a DM channel to the tracked list (dedup by channel_id).
+    pub fn add_dm_channel(&self, channel: Channel) {
+        let mut dm = self.dm_channels.borrow_mut();
+        if !dm.iter().any(|c| c.channel_id == channel.channel_id) {
+            dm.push(channel);
+        }
+    }
+
     pub fn messages_for(&self, channel_id: &str) -> Vec<Message> {
         self.messages.borrow().get(channel_id).cloned().unwrap_or_default()
     }
@@ -403,8 +420,148 @@ impl CoreModel {
             EchoEvent::PresenceUpdated(p) => {
                 self.presence.borrow_mut().insert(p.identity_id.clone(), p.status);
             }
+            EchoEvent::ReactionAdded(r) => {
+                let mut reactions = self.reactions.borrow_mut();
+                let msg_reactions = reactions.entry(r.message_id.clone()).or_default();
+                if !msg_reactions.iter().any(|rx| rx.persona_id == r.persona_id && rx.emoji == r.emoji) {
+                    msg_reactions.push(Reaction {
+                        emoji: r.emoji.clone(),
+                        identity_id: r.identity_id.clone(),
+                        persona_id: r.persona_id.clone(),
+                        display_name: r.display_name.clone(),
+                    });
+                }
+            }
+            EchoEvent::ReactionRemoved(r) => {
+                let mut reactions = self.reactions.borrow_mut();
+                if let Some(msg_reactions) = reactions.get_mut(&r.message_id) {
+                    msg_reactions.retain(|rx| !(rx.persona_id == r.persona_id && rx.emoji == r.emoji));
+                }
+            }
             _ => {}
         }
+    }
+
+    // -- Reactions --
+
+    /// Return all reactions for a message.
+    pub fn reactions_for(&self, message_id: &str) -> Vec<Reaction> {
+        self.reactions.borrow().get(message_id).cloned().unwrap_or_default()
+    }
+
+    /// Add a reaction to a message via the SDK.
+    ///
+    /// The `persona_id` identifies which guild persona is reacting.
+    /// Typically the current user's persona in the active guild.
+    pub async fn add_reaction(
+        &self,
+        message_id: &str,
+        persona_id: &str,
+        emoji: &str,
+        channel_id: &str,
+    ) -> Result<(), EchoError> {
+        self.client
+            .messaging()
+            .add_reaction(message_id, persona_id, emoji, channel_id)
+            .await
+    }
+
+    /// Remove a reaction from a message via the SDK.
+    pub async fn remove_reaction(
+        &self,
+        message_id: &str,
+        persona_id: &str,
+        emoji: &str,
+        channel_id: &str,
+    ) -> Result<(), EchoError> {
+        self.client
+            .messaging()
+            .remove_reaction(message_id, persona_id, emoji, channel_id)
+            .await
+    }
+
+    // -- DMs --
+
+    /// Open or create a direct message channel with the given identities.
+    /// The returned channel is stored in the DM channel list.
+    pub async fn open_dm(
+        &self,
+        identity_ids: &[String],
+    ) -> Result<Channel, EchoError> {
+        let channel = self.client.messaging().open_dm(identity_ids).await?;
+        self.add_dm_channel(channel.clone());
+        Ok(channel)
+    }
+}
+
+// ── Reaction types ──────────────────────────────────────────────────
+
+/// A single reaction on a message.
+#[derive(Clone, Debug)]
+pub struct Reaction {
+    pub emoji: String,
+    pub identity_id: String,
+    pub persona_id: String,
+    pub display_name: String,
+}
+
+/// A grouped reaction (same emoji, count, and self-flag).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReactionGroup {
+    pub emoji: String,
+    pub count: usize,
+    pub includes_self: bool,
+}
+
+/// Group raw reactions by emoji, count them, and mark whether the
+/// current user has reacted.
+///
+/// Results are sorted by count descending, then alphabetically by emoji.
+pub fn group_reactions(reactions: &[Reaction], current_identity_id: &str) -> Vec<ReactionGroup> {
+    let mut groups: HashMap<String, ReactionGroup> = HashMap::new();
+    for r in reactions {
+        let entry = groups.entry(r.emoji.clone()).or_insert(ReactionGroup {
+            emoji: r.emoji.clone(),
+            count: 0,
+            includes_self: false,
+        });
+        entry.count += 1;
+        if r.identity_id == current_identity_id {
+            entry.includes_self = true;
+        }
+    }
+    let mut result: Vec<ReactionGroup> = groups.into_values().collect();
+    result.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.emoji.cmp(&b.emoji)));
+    result
+}
+
+// ── Recent emojis ───────────────────────────────────────────────────
+
+/// Track recently used emojis with LRU semantics.
+pub struct RecentEmojis {
+    emojis: Vec<String>,
+    max: usize,
+}
+
+impl RecentEmojis {
+    pub fn new(max: usize) -> Self {
+        Self {
+            emojis: Vec::new(),
+            max,
+        }
+    }
+
+    /// Record an emoji as recently used. Moves it to the front if
+    /// already present.
+    pub fn record(&mut self, emoji: &str) {
+        self.emojis.retain(|e| e != emoji);
+        self.emojis.insert(0, emoji.to_string());
+        self.emojis.truncate(self.max);
+    }
+
+    /// Return the current list of recent emojis (most recent first).
+    pub fn list(&self) -> &[String] {
+        &self.emojis
     }
 }
 
@@ -418,6 +575,126 @@ pub struct CacheHydration {
     pub personas: Vec<(String, Vec<Persona>)>,
 }
 
+/// Sort personas for the member list sidebar.
+///
+/// Personas with at least one role (`role_ids` non-empty) appear first,
+/// followed by those without roles. Within each group, sort alphabetically
+/// by `display_name`.
+///
+/// When a Role type with a hierarchy field lands, this sort can be upgraded
+/// to sort by highest role first.
+pub fn sorted_member_list(personas: &[Persona]) -> Vec<Persona> {
+    let mut cloned: Vec<Persona> = personas.to_vec();
+    cloned.sort_by(|a, b| {
+        let a_has_roles = !a.role_ids.is_empty();
+        let b_has_roles = !b.role_ids.is_empty();
+        b_has_roles
+            .cmp(&a_has_roles)
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+    cloned
+}
+
+// ── Mention parsing ─────────────────────────────────────────────────
+
+/// A raw mention match found in message content (e.g. `@id_abc123`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MentionMatch {
+    /// The identity ID extracted after the `@`.
+    pub identity_id: String,
+    /// Byte offset where `@` starts in the content.
+    pub start: usize,
+    /// Byte offset just past the end of the identity ID.
+    pub end: usize,
+}
+
+/// A resolved mention ready for display.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedMention {
+    pub identity_id: String,
+    pub display_name: String,
+}
+
+/// Find all `@<id>` patterns in message content.
+///
+/// An ID is one or more word characters (`[a-zA-Z0-9_]+`) immediately
+/// following an `@` sign. Offsets are byte offsets into the content.
+pub fn parse_mentions(content: &str) -> Vec<MentionMatch> {
+    let mut results = Vec::new();
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        if bytes[i] == b'@' && (i == 0 || !is_word_byte(bytes[i - 1])) {
+            let start = i;
+            i += 1;
+            let id_start = i;
+            while i < len && is_word_byte(bytes[i]) {
+                i += 1;
+            }
+            if i > id_start {
+                let identity_id = content[id_start..i].to_string();
+                results.push(MentionMatch {
+                    identity_id,
+                    start,
+                    end: i,
+                });
+            }
+        } else {
+            i += 1;
+        }
+    }
+    results
+}
+
+/// Resolve mention matches to display names using cached persona data.
+///
+/// Personas passed as a map of `identity_id → display_name`.
+/// Unresolvable mentions fall back to showing the raw identity_id.
+pub fn resolve_mentions(
+    matches: &[MentionMatch],
+    persona_names: &HashMap<String, String>,
+) -> Vec<ResolvedMention> {
+    matches
+        .iter()
+        .map(|m| {
+            let display_name = persona_names
+                .get(&m.identity_id)
+                .cloned()
+                .unwrap_or_else(|| m.identity_id.clone());
+            ResolvedMention {
+                identity_id: m.identity_id.clone(),
+                display_name,
+            }
+        })
+        .collect()
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+// ── DM helpers ──────────────────────────────────────────────────────
+
+/// Check if a channel is a direct message conversation.
+/// DM channels have `type` set to `CHANNEL_TYPE_DM` (1).
+pub fn is_dm_channel(channel: &Channel) -> bool {
+    channel.r#type == 1
+}
+
+/// Return the other participant in a DM conversation.
+///
+/// Given the list of personas in a DM and the current user's identity_id,
+/// returns the persona of the other participant. Returns `None` if no
+/// other participant is found or if the list is empty.
+pub fn dm_participant(personas: &[Persona], current_identity_id: &str) -> Option<Persona> {
+    personas
+        .iter()
+        .find(|p| p.identity_id != current_identity_id)
+        .cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,6 +702,73 @@ mod tests {
     use echo_sdk::transport::{GatewayStreamHandle, Transport};
     use std::sync::atomic::{AtomicU32, Ordering};
     use tokio::sync::mpsc;
+
+    // ── sorted_member_list tests ─────────────────────────────────
+
+    fn make_persona(identity_id: &str, display_name: &str, roles: &[&str]) -> Persona {
+        Persona {
+            identity_id: identity_id.to_string(),
+            guild_id: "g1".to_string(),
+            display_name: display_name.to_string(),
+            avatar_url: String::new(),
+            role_ids: roles.iter().map(|s| s.to_string()).collect(),
+            active: true,
+        }
+    }
+
+    #[test]
+    fn sort_roles_first_then_alphabetical() {
+        let personas = vec![
+            make_persona("id1", "Charlie", &[]),
+            make_persona("id2", "Alice", &["admin"]),
+            make_persona("id3", "Bob", &["member"]),
+            make_persona("id4", "Dave", &[]),
+        ];
+        let sorted = sorted_member_list(&personas);
+        // Roles first: Alice (admin), Bob (member)
+        // Then no-roles alphabetical: Charlie, Dave
+        assert_eq!(sorted[0].display_name, "Alice", "admin role should be first");
+        assert_eq!(sorted[1].display_name, "Bob", "member role should be second");
+        assert_eq!(sorted[2].display_name, "Charlie", "no-role alphabetical first");
+        assert_eq!(sorted[3].display_name, "Dave", "no-role alphabetical second");
+    }
+
+    #[test]
+    fn sort_roles_first_multiple_same_role() {
+        let personas = vec![
+            make_persona("id1", "Zelda", &["member"]),
+            make_persona("id2", "Alice", &["member"]),
+        ];
+        let sorted = sorted_member_list(&personas);
+        assert_eq!(sorted[0].display_name, "Alice");
+        assert_eq!(sorted[1].display_name, "Zelda");
+    }
+
+    #[test]
+    fn sort_empty_list_returns_empty() {
+        let sorted = sorted_member_list(&[]);
+        assert!(sorted.is_empty());
+    }
+
+    #[test]
+    fn sort_single_persona() {
+        let personas = vec![make_persona("id1", "Solo", &[])];
+        let sorted = sorted_member_list(&personas);
+        assert_eq!(sorted.len(), 1);
+        assert_eq!(sorted[0].display_name, "Solo");
+    }
+
+    #[test]
+    fn sort_does_not_mutate_input() {
+        let personas = vec![
+            make_persona("id1", "Charlie", &[]),
+            make_persona("id2", "Alice", &["admin"]),
+        ];
+        let _sorted = sorted_member_list(&personas);
+        // Original order unchanged
+        assert_eq!(personas[0].display_name, "Charlie");
+        assert_eq!(personas[1].display_name, "Alice");
+    }
 
     /// A mock Transport that records calls and returns canned responses.
     struct MockTransport {
@@ -495,8 +839,17 @@ mod tests {
         async fn list_channels(&self, _: &str, _: u32, _: Option<&str>) -> Result<(Vec<echo_proto::echo::messaging::v1::Channel>, Option<String>), EchoError> {
             unimplemented!()
         }
-        async fn open_dm(&self, _: &[String]) -> Result<echo_proto::echo::messaging::v1::Channel, EchoError> {
-            unimplemented!()
+        async fn open_dm(&self, identity_ids: &[String]) -> Result<echo_proto::echo::messaging::v1::Channel, EchoError> {
+            Ok(echo_proto::echo::messaging::v1::Channel {
+                channel_id: format!("dm-{}", identity_ids.join("-")),
+                guild_id: String::new(),
+                r#type: 1, // CHANNEL_TYPE_DM
+                name: format!("DM {}", identity_ids.len()),
+                topic: String::new(),
+                parent_channel_id: None,
+                position: 0,
+                is_archived: false,
+            })
         }
         async fn send_message(&self, _: &str, _: &str, _: &str, _: &[String]) -> Result<echo_proto::echo::messaging::v1::Message, EchoError> {
             unimplemented!()
@@ -553,10 +906,10 @@ mod tests {
             unimplemented!()
         }
         async fn add_reaction(&self, _: &str, _: &str, _: &str, _: &str) -> Result<(), EchoError> {
-            unimplemented!()
+            Ok(())
         }
         async fn remove_reaction(&self, _: &str, _: &str, _: &str, _: &str) -> Result<(), EchoError> {
-            unimplemented!()
+            Ok(())
         }
         async fn pin_message(&self, _: &str) -> Result<(), EchoError> {
             unimplemented!()
@@ -703,5 +1056,458 @@ mod tests {
 
         let session = model.client().session().unwrap();
         assert_eq!(session.identity_id, "id_test");
+    }
+
+    // ── group_reactions tests ────────────────────────────────────
+
+    fn r(emoji: &str, identity_id: &str, persona_id: &str) -> Reaction {
+        Reaction {
+            emoji: emoji.to_string(),
+            identity_id: identity_id.to_string(),
+            persona_id: persona_id.to_string(),
+            display_name: "User".to_string(),
+        }
+    }
+
+    #[test]
+    fn group_reactions_counts_by_emoji() {
+        let reactions = vec![
+            r("👍", "alice", "p1"),
+            r("👍", "bob", "p2"),
+            r("❤️", "alice", "p1"),
+        ];
+        let groups = group_reactions(&reactions, "none");
+        assert_eq!(groups.len(), 2);
+        // 👍 has 2, ❤️ has 1 — sorted by count descending
+        assert_eq!(groups[0].emoji, "👍");
+        assert_eq!(groups[0].count, 2);
+        assert_eq!(groups[0].includes_self, false);
+        assert_eq!(groups[1].emoji, "❤️");
+        assert_eq!(groups[1].count, 1);
+    }
+
+    #[test]
+    fn group_reactions_detects_self() {
+        let reactions = vec![
+            r("👍", "alice", "p1"),
+            r("👍", "bob", "p2"),
+        ];
+        let groups = group_reactions(&reactions, "alice");
+        assert_eq!(groups[0].includes_self, true);
+    }
+
+    #[test]
+    fn group_reactions_empty_returns_empty() {
+        let groups = group_reactions(&[], "alice");
+        assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn group_reactions_same_count_sorted_alphabetically() {
+        let reactions = vec![
+            r("😄", "alice", "p1"),
+            r("👍", "bob", "p2"),
+        ];
+        let groups = group_reactions(&reactions, "none");
+        assert_eq!(groups[0].emoji, "👍");
+        assert_eq!(groups[1].emoji, "😄");
+    }
+
+    // ── RecentEmojis tests ───────────────────────────────────────
+
+    #[test]
+    fn recent_emojis_records_and_lists() {
+        let mut recent = RecentEmojis::new(3);
+        recent.record("👍");
+        recent.record("❤️");
+        assert_eq!(recent.list(), &["❤️", "👍"]);
+    }
+
+    #[test]
+    fn recent_emojis_moves_existing_to_front() {
+        let mut recent = RecentEmojis::new(3);
+        recent.record("👍");
+        recent.record("❤️");
+        recent.record("👍"); // 👍 should move to front
+        assert_eq!(recent.list(), &["👍", "❤️"]);
+    }
+
+    #[test]
+    fn recent_emojis_truncates_at_max() {
+        let mut recent = RecentEmojis::new(2);
+        recent.record("a");
+        recent.record("b");
+        recent.record("c");
+        assert_eq!(recent.list().len(), 2);
+        assert_eq!(recent.list(), &["c", "b"]);
+    }
+
+    #[test]
+    fn recent_emojis_empty_by_default() {
+        let recent = RecentEmojis::new(5);
+        assert!(recent.list().is_empty());
+    }
+
+    // ── CoreModel reaction state tests ───────────────────────────
+
+    #[test]
+    fn apply_event_reaction_added_stores_reaction() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        let event = EchoEvent::ReactionAdded(echo_proto::echo::gateway::v1::ReactionAdded {
+            message_id: "msg1".into(),
+            channel_id: "ch1".into(),
+            persona_id: "p1".into(),
+            identity_id: "alice".into(),
+            display_name: "Alice".into(),
+            emoji: "👍".into(),
+        });
+        model.apply_event(&event);
+        let reactions = model.reactions_for("msg1");
+        assert_eq!(reactions.len(), 1);
+        assert_eq!(reactions[0].emoji, "👍");
+        assert_eq!(reactions[0].identity_id, "alice");
+    }
+
+    #[test]
+    fn apply_event_reaction_added_deduplicates() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        let event = EchoEvent::ReactionAdded(echo_proto::echo::gateway::v1::ReactionAdded {
+            message_id: "msg1".into(),
+            channel_id: "ch1".into(),
+            persona_id: "p1".into(),
+            identity_id: "alice".into(),
+            display_name: "Alice".into(),
+            emoji: "👍".into(),
+        });
+        model.apply_event(&event);
+        model.apply_event(&event); // duplicate
+        assert_eq!(model.reactions_for("msg1").len(), 1);
+    }
+
+    #[test]
+    fn apply_event_reaction_removed_removes_reaction() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        // Add a reaction
+        model.apply_event(&EchoEvent::ReactionAdded(echo_proto::echo::gateway::v1::ReactionAdded {
+            message_id: "msg1".into(),
+            channel_id: "ch1".into(),
+            persona_id: "p1".into(),
+            identity_id: "alice".into(),
+            display_name: "Alice".into(),
+            emoji: "👍".into(),
+        }));
+        // Remove it
+        model.apply_event(&EchoEvent::ReactionRemoved(echo_proto::echo::gateway::v1::ReactionRemoved {
+            message_id: "msg1".into(),
+            channel_id: "ch1".into(),
+            persona_id: "p1".into(),
+            emoji: "👍".into(),
+        }));
+        assert!(model.reactions_for("msg1").is_empty());
+    }
+
+    #[test]
+    fn reactions_for_unknown_message_returns_empty() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        assert!(model.reactions_for("nonexistent").is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_reaction_delegates_to_sdk() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        model.login("alice", "hunter2").await.unwrap();
+        let result = model.add_reaction("msg1", "p1", "👍", "ch1").await;
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn remove_reaction_delegates_to_sdk() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        model.login("alice", "hunter2").await.unwrap();
+        let result = model.remove_reaction("msg1", "p1", "👍", "ch1").await;
+        assert!(result.is_ok());
+    }
+
+    // ── parse_mentions tests ─────────────────────────────────────
+
+    #[test]
+    fn parse_single_mention() {
+        let matches = parse_mentions("hello @alice how are you");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].identity_id, "alice");
+        assert_eq!(matches[0].start, 6);
+        assert_eq!(matches[0].end, 12);
+    }
+
+    #[test]
+    fn parse_multiple_mentions() {
+        let matches = parse_mentions("@alice and @bob_42 check this out");
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].identity_id, "alice");
+        assert_eq!(matches[1].identity_id, "bob_42");
+    }
+
+    #[test]
+    fn parse_no_mentions() {
+        let matches = parse_mentions("hello world, no mentions here");
+        assert!(matches.is_empty());
+    }
+
+    #[test]
+    fn parse_email_is_not_mention() {
+        let matches = parse_mentions("email me at user@example.com");
+        assert!(matches.is_empty());
+    }
+
+    #[test]
+    fn parse_mention_at_start() {
+        let matches = parse_mentions("@first hello");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].identity_id, "first");
+        assert_eq!(matches[0].start, 0);
+    }
+
+    #[test]
+    fn parse_at_sign_alone_no_match() {
+        let matches = parse_mentions("just an @ sign");
+        assert!(matches.is_empty());
+    }
+
+    #[test]
+    fn parse_mixed_content() {
+        let matches = parse_mentions("Hey @alice, see @id_abc_123 and bob@mail.com");
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].identity_id, "alice");
+        assert_eq!(matches[1].identity_id, "id_abc_123");
+    }
+
+    // ── resolve_mentions tests ───────────────────────────────────
+
+    #[test]
+    fn resolve_known_mentions() {
+        let mut names = HashMap::new();
+        names.insert("alice".into(), "Alice Wonderland".into());
+        names.insert("bob".into(), "Bob Builder".into());
+        let matches = parse_mentions("@alice say hi to @bob");
+        let resolved = resolve_mentions(&matches, &names);
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].identity_id, "alice");
+        assert_eq!(resolved[0].display_name, "Alice Wonderland");
+        assert_eq!(resolved[1].identity_id, "bob");
+        assert_eq!(resolved[1].display_name, "Bob Builder");
+    }
+
+    #[test]
+    fn resolve_unknown_mentions_fall_back_to_id() {
+        let names = HashMap::new();
+        let matches = parse_mentions("hello @unknown_user");
+        let resolved = resolve_mentions(&matches, &names);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].identity_id, "unknown_user");
+        assert_eq!(resolved[0].display_name, "unknown_user");
+    }
+
+    #[test]
+    fn resolve_empty_returns_empty() {
+        let names = HashMap::new();
+        let resolved = resolve_mentions(&[], &names);
+        assert!(resolved.is_empty());
+    }
+
+    // ── DM helper tests ──────────────────────────────────────────────
+
+    #[test]
+    fn is_dm_channel_true_for_type_1() {
+        let ch = Channel {
+            channel_id: "dm1".into(),
+            guild_id: String::new(),
+            r#type: 1,
+            name: "DM".into(),
+            topic: String::new(),
+            parent_channel_id: None,
+            position: 0,
+            is_archived: false,
+        };
+        assert!(is_dm_channel(&ch));
+    }
+
+    #[test]
+    fn is_dm_channel_false_for_guild_type() {
+        let ch = Channel {
+            channel_id: "g1".into(),
+            guild_id: "guild1".into(),
+            r#type: 2,
+            name: "general".into(),
+            topic: String::new(),
+            parent_channel_id: None,
+            position: 0,
+            is_archived: false,
+        };
+        assert!(!is_dm_channel(&ch));
+    }
+
+    #[test]
+    fn is_dm_channel_false_for_unspecified_type() {
+        let ch = Channel {
+            channel_id: "x".into(),
+            guild_id: String::new(),
+            r#type: 0,
+            name: String::new(),
+            topic: String::new(),
+            parent_channel_id: None,
+            position: 0,
+            is_archived: false,
+        };
+        assert!(!is_dm_channel(&ch));
+    }
+
+    #[test]
+    fn dm_participant_returns_other_person() {
+        let personas = vec![
+            Persona {
+                identity_id: "id_self".into(),
+                guild_id: String::new(),
+                display_name: "Me".into(),
+                avatar_url: String::new(),
+                role_ids: vec![],
+                active: true,
+            },
+            Persona {
+                identity_id: "id_other".into(),
+                guild_id: String::new(),
+                display_name: "Alice".into(),
+                avatar_url: String::new(),
+                role_ids: vec![],
+                active: true,
+            },
+        ];
+        let result = dm_participant(&personas, "id_self");
+        assert!(result.is_some());
+        let p = result.unwrap();
+        assert_eq!(p.identity_id, "id_other");
+        assert_eq!(p.display_name, "Alice");
+    }
+
+    #[test]
+    fn dm_participant_returns_none_when_only_self() {
+        let personas = vec![Persona {
+            identity_id: "id_self".into(),
+            guild_id: String::new(),
+            display_name: "Me".into(),
+            avatar_url: String::new(),
+            role_ids: vec![],
+            active: true,
+        }];
+        let result = dm_participant(&personas, "id_self");
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn dm_participant_returns_none_for_empty_list() {
+        let result = dm_participant(&[], "id_self");
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn dm_participant_handles_three_participants() {
+        // Group DM: returns first non-self participant
+        let personas = vec![
+            Persona {
+                identity_id: "id_self".into(),
+                guild_id: String::new(),
+                display_name: "Me".into(),
+                avatar_url: String::new(),
+                role_ids: vec![],
+                active: true,
+            },
+            Persona {
+                identity_id: "id_a".into(),
+                guild_id: String::new(),
+                display_name: "Alice".into(),
+                avatar_url: String::new(),
+                role_ids: vec![],
+                active: true,
+            },
+            Persona {
+                identity_id: "id_b".into(),
+                guild_id: String::new(),
+                display_name: "Bob".into(),
+                avatar_url: String::new(),
+                role_ids: vec![],
+                active: true,
+            },
+        ];
+        let result = dm_participant(&personas, "id_self");
+        assert!(result.is_some());
+        assert_eq!(result.unwrap().identity_id, "id_a");
+    }
+
+    #[tokio::test]
+    async fn open_dm_delegates_to_sdk() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        let result = model.open_dm(&["id_other".into()]).await;
+        assert!(result.is_ok());
+        let ch = result.unwrap();
+        assert_eq!(ch.r#type, 1); // DM type
+        assert_eq!(ch.guild_id, ""); // DMs have no guild
+        assert!(ch.channel_id.starts_with("dm-"));
+    }
+
+    #[tokio::test]
+    async fn open_dm_channel_id_includes_all_participants() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        let result = model.open_dm(&["id_a".into(), "id_b".into()]).await;
+        assert!(result.is_ok());
+        let ch = result.unwrap();
+        assert!(ch.channel_id.contains("id_a"));
+        assert!(ch.channel_id.contains("id_b"));
+    }
+
+    #[tokio::test]
+    async fn open_dm_stores_channel_in_dm_list() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        assert!(model.dm_channels().is_empty());
+        model.open_dm(&["id_other".into()]).await.unwrap();
+        let dms = model.dm_channels();
+        assert_eq!(dms.len(), 1);
+        assert_eq!(dms[0].r#type, 1);
+    }
+
+    #[tokio::test]
+    async fn open_dm_dedups_by_channel_id() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        model.open_dm(&["id_other".into()]).await.unwrap();
+        model.open_dm(&["id_other".into()]).await.unwrap();
+        let dms = model.dm_channels();
+        assert_eq!(dms.len(), 1, "should not duplicate DM with same participants");
+    }
+
+    #[test]
+    fn add_dm_channel_dedups() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        let ch = Channel {
+            channel_id: "dm1".into(),
+            guild_id: String::new(),
+            r#type: 1,
+            name: "DM".into(),
+            topic: String::new(),
+            parent_channel_id: None,
+            position: 0,
+            is_archived: false,
+        };
+        model.add_dm_channel(ch.clone());
+        model.add_dm_channel(ch);
+        assert_eq!(model.dm_channels().len(), 1);
     }
 }

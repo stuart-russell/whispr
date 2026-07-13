@@ -42,33 +42,41 @@ impl KeyringBackend for KeyringEntry {
 }
 
 fn main() {
-    // Build EchoClient inside a temporary tokio runtime since it needs one.
-    let (model, session_store) = tokio::runtime::Builder::new_current_thread()
+    // Tonic gRPC calls need a tokio runtime. Keep it alive and pass the
+    // handle to WhisprApp so SDK calls (register, login, send, etc) can
+    // be bridged from gpui's executor onto tokio.
+    let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("failed to create tokio runtime")
-        .block_on(async {
-            let keyring = KeyringEntry::new();
-            let session_store = Arc::new(SessionStore::new(keyring));
+        .expect("failed to create tokio runtime");
+    let tokio_handle = rt.handle().clone();
 
-            let client = EchoClient::builder()
-                .server_url("http://localhost:50051")
-                .build();
-            let model = Arc::new(CoreModel::new(client));
+    let (model, session_store) = rt.block_on(async {
+        let keyring = KeyringEntry::new();
+        let session_store = Arc::new(SessionStore::new(keyring));
 
-            (model, session_store)
-        });
+        let client = EchoClient::builder()
+            .server_url("http://localhost:50051")
+            .build();
+        let model = Arc::new(CoreModel::new(client));
+
+        (model, session_store)
+    });
+
+    // Keep the runtime alive for the app's lifetime.
+    std::mem::forget(rt);
 
     gpui_platform::application().run(move |cx| {
         gpui_component::init(cx);
 
         let model = model.clone();
         let session_store = session_store.clone();
+        let tokio_handle = tokio_handle.clone();
         cx.spawn(async move |cx| {
             cx.open_window(
                 WindowOptions::default(),
                 |window, cx| {
-                    let view = cx.new(|cx| WhisprApp::new(model, session_store, window, cx));
+                    let view = cx.new(|cx| WhisprApp::new(model, session_store, tokio_handle, window, cx));
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             )

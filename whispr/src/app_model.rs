@@ -3,7 +3,7 @@ use echo_sdk::client::{EchoEvent, SessionInfo};
 use gpui::{Context, EventEmitter};
 use std::collections::HashMap;
 use std::sync::Arc;
-use whispr_core::model::CoreModel;
+use whispr_core::model::{CoreModel, Reaction};
 
 // ── ModelEvent ─────────────────────────────────────────────────────
 
@@ -16,9 +16,12 @@ use whispr_core::model::CoreModel;
 pub enum ModelEvent {
     GuildsUpdated,
     ChannelsUpdated { guild_id: String },
+    DmChannelsUpdated,
     MessagesUpdated { channel_id: String },
     PersonasUpdated { guild_id: String },
     PresenceUpdated { identity_id: String },
+    ReactionsUpdated { message_id: String },
+    MentionReceived { author: String, channel_id: String, snippet: String },
     ActiveGuildChanged,
     ActiveChannelChanged,
     LoggedIn,
@@ -44,9 +47,11 @@ pub struct AppModel {
     // ── Projection (mirror of CoreModel state) ─────────────────────
     guilds: Vec<Guild>,
     channels: HashMap<String, Vec<Channel>>,
+    dm_channels: Vec<Channel>,
     messages: HashMap<String, Vec<Message>>,
     personas: HashMap<String, Vec<Persona>>,
     presence: HashMap<String, i32>,
+    reactions: HashMap<String, Vec<Reaction>>,
 
     // ── View state ─────────────────────────────────────────────────
     active_guild_id: Option<String>,
@@ -77,9 +82,11 @@ impl AppModel {
             core,
             guilds: Vec::new(),
             channels: HashMap::new(),
+            dm_channels: Vec::new(),
             messages: HashMap::new(),
             personas: HashMap::new(),
             presence: HashMap::new(),
+            reactions: HashMap::new(),
             active_guild_id: None,
             active_channel_id: None,
             connection_status: ConnectionStatus::default(),
@@ -101,6 +108,7 @@ impl AppModel {
             self.channels.insert(gid.clone(), self.core.channels_for(gid));
             self.personas.insert(gid.clone(), self.core.personas_for(gid));
         }
+        self.dm_channels = self.core.dm_channels();
     }
 
     // ── Event processing ───────────────────────────────────────────
@@ -117,6 +125,18 @@ impl AppModel {
                 cx.emit(ModelEvent::MessagesUpdated {
                     channel_id: msg.channel_id.clone(),
                 });
+                // Check for @mentions of the local identity
+                if let Some(session) = self.core.session() {
+                    let needle = format!("@{}", &session.identity_id);
+                    if msg.content.contains(&needle) {
+                        let snippet: String = msg.content.chars().take(100).collect();
+                        cx.emit(ModelEvent::MentionReceived {
+                            author: msg.author_display_name.clone(),
+                            channel_id: msg.channel_id.clone(),
+                            snippet,
+                        });
+                    }
+                }
             }
             EchoEvent::MessageEdited(msg) => {
                 self.sync_messages(&msg.channel_id);
@@ -164,13 +184,26 @@ impl AppModel {
                 // Re-sync all guilds and channels — channel events don't carry guild_id yet
                 self.sync_all();
                 cx.emit(ModelEvent::GuildsUpdated);
+                cx.emit(ModelEvent::DmChannelsUpdated);
             }
             EchoEvent::ChannelUpdated(_) | EchoEvent::ChannelDeleted(_) => {
                 self.sync_all();
                 cx.emit(ModelEvent::GuildsUpdated);
             }
+            EchoEvent::ReactionAdded(r) => {
+                self.sync_reactions(&r.message_id);
+                cx.emit(ModelEvent::ReactionsUpdated {
+                    message_id: r.message_id.clone(),
+                });
+            }
+            EchoEvent::ReactionRemoved(r) => {
+                self.sync_reactions(&r.message_id);
+                cx.emit(ModelEvent::ReactionsUpdated {
+                    message_id: r.message_id.clone(),
+                });
+            }
             _ => {
-                // ReactionAdded, ReactionRemoved, Stream*, GuildInviteReceived — no-op for now
+                // Stream*, GuildInviteReceived — no-op for now
             }
         }
         cx.notify();
@@ -194,6 +227,15 @@ impl AppModel {
         }
     }
 
+    fn sync_reactions(&mut self, message_id: &str) {
+        self.reactions
+            .insert(message_id.to_string(), self.core.reactions_for(message_id));
+    }
+
+    fn sync_dm_channels(&mut self) {
+        self.dm_channels = self.core.dm_channels();
+    }
+
     // ── Projection getters (views read from these) ─────────────────
 
     pub fn guilds(&self) -> Vec<Guild> {
@@ -202,6 +244,11 @@ impl AppModel {
 
     pub fn channels_for(&self, guild_id: &str) -> Vec<Channel> {
         self.channels.get(guild_id).cloned().unwrap_or_default()
+    }
+
+    /// Return all known DM channels.
+    pub fn dm_channels(&self) -> Vec<Channel> {
+        self.dm_channels.clone()
     }
 
     pub fn messages_for(&self, channel_id: &str) -> Vec<Message> {
@@ -216,8 +263,31 @@ impl AppModel {
         self.presence.get(identity_id).copied()
     }
 
+    /// Build a map of identity_id → display_name from all cached personas.
+    /// Used by mention resolution.
+    pub fn persona_display_names(&self) -> HashMap<String, String> {
+        let mut names = HashMap::new();
+        for personas in self.personas.values() {
+            for p in personas {
+                names.insert(p.identity_id.clone(), p.display_name.clone());
+            }
+        }
+        names
+    }
+
+    pub fn reactions_for(&self, message_id: &str) -> Vec<Reaction> {
+        self.reactions.get(message_id).cloned().unwrap_or_default()
+    }
+
     pub fn last_own_message(&self, channel_id: &str) -> Option<(String, String)> {
         self.core.last_own_message(channel_id)
+    }
+
+    /// Sync DM channels from CoreModel and emit `DmChannelsUpdated`.
+    pub fn refresh_dm_channels(&mut self, cx: &mut Context<Self>) {
+        self.sync_dm_channels();
+        cx.emit(ModelEvent::DmChannelsUpdated);
+        cx.notify();
     }
 
     // ── View state (active guild/channel) ──────────────────────────

@@ -1,4 +1,4 @@
-use crate::app_model::AppModel;
+use crate::app_model::{AppModel, ModelEvent};
 use crate::event_handler::{GuiBridgeEvent, GuiEventHandler};
 use gpui::{prelude::FluentBuilder, InteractiveElement as _, Size as GpuiSize, *};
 use gpui_component::{
@@ -19,6 +19,7 @@ use gpui_component::{
 };
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 use whispr_core::event_loop::{EventLoop, EventLoopConfig};
+use whispr_core::model::{group_reactions, parse_mentions, resolve_mentions, sorted_member_list, RecentEmojis};
 use whispr_core::session::SessionStore;
 
 // Catppuccin Mocha palette
@@ -35,6 +36,7 @@ const RED: u32 = 0xF38BA8;
 pub struct WhisprApp {
     app_model: Entity<AppModel>,
     session_store: Arc<SessionStore>,
+    tokio_handle: tokio::runtime::Handle,
     // Login form state
     login_identifier_input: Entity<InputState>,
     password_input: Entity<InputState>,
@@ -59,12 +61,17 @@ pub struct WhisprApp {
     quick_switcher_input: Entity<InputState>,
     // EventLoop
     event_loop_started: bool,
+    // Notifications
+    window_focused: bool,
+    // Reactions
+    recent_emojis: RecentEmojis,
 }
 
 impl WhisprApp {
     pub fn new(
         model: Arc<whispr_core::model::CoreModel>,
         session_store: Arc<SessionStore>,
+        tokio_handle: tokio::runtime::Handle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -89,6 +96,33 @@ impl WhisprApp {
         // Re-render WhisprApp whenever AppModel changes
         cx.observe(&app_model, |_, _entity, cx| cx.notify()).detach();
 
+        // Fire desktop notifications for @mentions when window is unfocused
+        cx.subscribe(&app_model, |this, _entity, event: &ModelEvent, _cx| {
+            match event {
+                ModelEvent::MentionReceived { author, channel_id: _, snippet } => {
+                    if !this.window_focused {
+                        let title = format!("{} mentioned you", author);
+                        let body = if snippet.len() > 60 {
+                            format!("{}...", &snippet[..60])
+                        } else {
+                            snippet.clone()
+                        };
+                        let _ = notify_rust::Notification::new()
+                            .summary(&title)
+                            .body(&body)
+                            .appname("Whispr")
+                            .timeout(5000)
+                            .show();
+                    }
+                }
+                ModelEvent::DmChannelsUpdated => {
+                    _cx.notify();
+                }
+                _ => {}
+            }
+        })
+        .detach();
+
         // Send message on Enter
         cx.subscribe_in(
             &composer_input,
@@ -104,6 +138,7 @@ impl WhisprApp {
         Self {
             app_model,
             session_store,
+            tokio_handle,
             login_identifier_input,
             password_input,
             is_registering: false,
@@ -122,6 +157,8 @@ impl WhisprApp {
             show_quick_switcher: false,
             quick_switcher_input,
             event_loop_started: false,
+            window_focused: true,
+            recent_emojis: RecentEmojis::new(20),
         }
     }
 
@@ -129,6 +166,7 @@ impl WhisprApp {
         let store = self.session_store.clone();
         let core = self.app_model.read(cx).core().clone();
         let app_model = self.app_model.clone();
+        let tokio_handle = self.tokio_handle.clone();
         cx.spawn(async move |this, cx| {
             let session = store.restore();
             let ok = match session {
@@ -137,7 +175,9 @@ impl WhisprApp {
                     let token = session.token.clone();
                     let identity_id = session.identity_id.clone();
                     core.restore_session(&token, &identity_id);
-                    match core.connect().await {
+                    match tokio::task::block_in_place(|| {
+                        tokio_handle.block_on(async { core.connect().await })
+                    }) {
                         Ok(()) => {
                             this.update(cx, |this, cx| {
                                 this.last_display_name = Some(display_name);
@@ -180,7 +220,12 @@ impl WhisprApp {
         let client_arc = self.app_model.read(cx).core().client().clone();
         let (handler, mut rx) = GuiEventHandler::channel();
         let event_loop = EventLoop::new_from_arc(client_arc, handler, EventLoopConfig::default());
+
+        // EventLoop::start() internally calls tokio::spawn — must be
+        // called from within a tokio runtime context.
+        let _guard = self.tokio_handle.enter();
         event_loop.start();
+        drop(_guard);
 
         // Drain events from the bridge channel into AppModel on the gpui thread
         cx.spawn(async move |_this, cx| {
@@ -202,6 +247,9 @@ impl WhisprApp {
 
 impl Render for WhisprApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Track window focus for desktop notification suppression
+        self.window_focused = window.is_window_active();
+
         if !self.auto_restore_attempted {
             self.try_auto_restore(cx);
             self.render_loading().into_any_element()
@@ -415,16 +463,24 @@ impl WhisprApp {
         self.error_message = None;
         cx.notify();
 
+        let tokio_handle = self.tokio_handle.clone();
         cx.spawn(async move |this, cx| {
-            let result = if is_registering {
-                let reg = core.register(&login_identifier, &password).await;
-                match reg {
-                    Ok(()) => core.login(&login_identifier, &password).await,
-                    Err(e) => Err(e),
-                }
-            } else {
-                core.login(&login_identifier, &password).await
-            };
+            // Bridge: tonic needs a tokio context but SDK types aren't Send.
+            // block_in_place expands the thread pool while handle.block_on
+            // enters the tokio runtime on this thread.
+            let result = tokio::task::block_in_place(|| {
+                tokio_handle.block_on(async {
+                    if is_registering {
+                        let reg = core.register(&login_identifier, &password).await;
+                        match reg {
+                            Ok(()) => core.login(&login_identifier, &password).await,
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        core.login(&login_identifier, &password).await
+                    }
+                })
+            });
 
             this.update(cx, |this, cx| {
                 match result {
@@ -443,6 +499,7 @@ impl WhisprApp {
                     Err(e) => {
                         this.is_loading = false;
                         this.error_message = Some(format!("{}: {}", e.code, e.message));
+                        let _ = std::fs::write("/tmp/whispr_error.txt", format!("code={} msg={}", e.code, e.message));
                     }
                 }
                 cx.notify();
@@ -603,7 +660,10 @@ impl WhisprApp {
             .iter()
             .map(|msg| {
                 let line_count = msg.content.lines().count().max(1) as f32;
-                let estimated_height = px(48.0 + line_count * 18.0);
+                let mut estimated_height = px(48.0 + line_count * 18.0);
+                if !self.app_model.read(cx).reactions_for(&msg.message_id).is_empty() {
+                    estimated_height += px(24.0);
+                }
                 size(px(0.), estimated_height) // width is ignored by v_virtual_list
             })
             .collect();
@@ -637,6 +697,7 @@ impl WhisprApp {
                                         .px_3()
                                         .rounded_md()
                                         .hover(|style| style.bg(rgba(0x45475A)))
+                                        .group("msg-hover")
                                         .child(
                                             div()
                                                 .flex()
@@ -667,13 +728,16 @@ impl WhisprApp {
                                                         .child("[message deleted]")
                                                         .into_any_element()
                                                 } else {
+                                                    let persona_names = this.app_model.read(_cx).persona_display_names();
+                                                    let display_content = resolve_mention_content(&msg.content, &persona_names);
                                                     TextView::markdown(
                                                         format!("msg-md-{ix}"),
-                                                        msg.content.clone(),
+                                                        display_content,
                                                     )
                                                     .into_any_element()
                                                 }),
                                         )
+                                        .child(this.render_reactions(msg.message_id.clone(), _cx))
                                         .into_any_element()
                                 })
                             })
@@ -769,16 +833,22 @@ impl WhisprApp {
 
         // If editing, send edit; otherwise send new message
         if let Some(message_id) = self.editing_message_id.take() {
+            let tokio_handle = self.tokio_handle.clone();
             cx.spawn(async move |_this, _cx| {
-                let _ = core.edit_message(&message_id, &text).await;
+                let _ = tokio::task::block_in_place(|| {
+                    tokio_handle.block_on(async { core.edit_message(&message_id, &text).await })
+                });
             })
             .detach();
         } else {
             let app_model = self.app_model.clone();
+            let tokio_handle = self.tokio_handle.clone();
             cx.spawn(async move |_this, _cx| {
                 let channel_id = app_model.read_with(_cx, |m, _| m.active_channel_id())
                     .unwrap_or_else(|| "general".into());
-                let _ = core.send_message(&channel_id, &text).await;
+                let _ = tokio::task::block_in_place(|| {
+                    tokio_handle.block_on(async { core.send_message(&channel_id, &text).await })
+                });
             })
             .detach();
         }
@@ -949,6 +1019,7 @@ impl WhisprApp {
             .as_ref()
             .map(|g| self.app_model.read(cx).channels_for(g))
             .unwrap_or_default();
+        let dm_channels = self.app_model.read(cx).dm_channels();
         let weak_self = cx.entity().downgrade();
 
         let guild_label = guild_id
@@ -973,47 +1044,171 @@ impl WhisprApp {
             .border_color(rgb(SURFACE0))
             .child(
                 div()
-                    .px_3()
-                    .pt_4()
-                    .pb_2()
-                    .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(TEXT))
-                    .child(guild_label),
-            )
-            .child(
-                div()
                     .flex_1()
                     .overflow_y_scrollbar()
-                    .px_2()
-                    .children(channels.iter().map(move |ch| {
-                        let ch_id = ch.channel_id.clone();
-                        let name = ch.name.clone();
-                        let topic = ch.topic.clone();
-                        let this = weak_self.clone();
+                    .v_flex()
+                    .child(
+                        div()
+                            .px_3()
+                            .pt_4()
+                            .pb_2()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child("Direct Messages"),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .children(dm_channels.iter().map({
+                                let weak_self = weak_self.clone();
+                                move |ch| {
+                                    let ch_id = ch.channel_id.clone();
+                                    let name = ch.name.clone();
+                                    let this = weak_self.clone();
 
-                        Button::new(format!("ch-{ch_id}"))
-                            .link()
-                            .label(format!("# {name}"))
-                            .w_full()
-                            .tooltip(if topic.is_empty() { name.clone() } else { topic })
-                            .on_click(move |_event, _window, cx| {
-                                if let Some(view) = this.upgrade() {
-                                    view.update(cx, |this, cx| {
-                                        this.app_model.update(cx, |m, cx| m.set_active_channel(Some(ch_id.clone()), cx));
-                                    });
+                                    Button::new(format!("dm-{ch_id}"))
+                                        .link()
+                                        .label(name)
+                                        .w_full()
+                                        .on_click(move |_event, _window, cx| {
+                                            if let Some(view) = this.upgrade() {
+                                                view.update(cx, |this, cx| {
+                                                    this.app_model.update(cx, |m, cx| m.set_active_channel(Some(ch_id.clone()), cx));
+                                                });
+                                            }
+                                        })
                                 }
-                            })
-                    })),
+                            })),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .pt_4()
+                            .pb_2()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child(guild_label),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .children(channels.iter().map({
+                                let weak_self = weak_self.clone();
+                                move |ch| {
+                                    let ch_id = ch.channel_id.clone();
+                                    let name = ch.name.clone();
+                                    let topic = ch.topic.clone();
+                                    let this = weak_self.clone();
+
+                                    Button::new(format!("ch-{ch_id}"))
+                                        .link()
+                                        .label(format!("# {name}"))
+                                        .w_full()
+                                        .tooltip(if topic.is_empty() { name.clone() } else { topic })
+                                        .on_click(move |_event, _window, cx| {
+                                            if let Some(view) = this.upgrade() {
+                                                view.update(cx, |this, cx| {
+                                                    this.app_model.update(cx, |m, cx| m.set_active_channel(Some(ch_id.clone()), cx));
+                                                });
+                                            }
+                                        })
+                                }
+                            })),
+                    ),
             )
     }
 
     fn render_member_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let guild_id = self.app_model.read(cx).active_guild_id();
-        let personas = guild_id
-            .as_ref()
-            .map(|g| self.app_model.read(cx).personas_for(g))
-            .unwrap_or_default();
+        let active_channel_id = self.app_model.read(cx).active_channel_id();
+        let weak_self = cx.entity().downgrade();
+
+        let header = "Members";
+        let mut entries: Vec<AnyElement> = Vec::new();
+
+        if let Some(gid) = guild_id {
+            let personas = self.app_model.read(cx).personas_for(&gid);
+            let personas = sorted_member_list(&personas);
+            for p in personas.iter() {
+                let identity_id = p.identity_id.clone();
+                let name = p.display_name.clone();
+                let presence = self.app_model.read(cx).presence_of(&identity_id);
+                let badge_color = presence_color(presence.unwrap_or(-1));
+                let this = weak_self.clone();
+
+                entries.push(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Badge::new()
+                                .dot()
+                                .color(badge_color)
+                                .child(Avatar::new().name(&name).small())
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(SUBTEXT))
+                                .child(name),
+                        )
+                        .on_mouse_down(MouseButton::Right, move |_event, _window, cx| {
+                            if let Some(view) = this.upgrade() {
+                                view.update(cx, |this, cx| {
+                                    this.open_dm_with(identity_id.clone(), cx);
+                                });
+                            }
+                        })
+                        .into_any_element(),
+                );
+            }
+        } else if let Some(ch_id) = active_channel_id {
+            let dm_channels = self.app_model.read(cx).dm_channels();
+            let label = dm_channels
+                .iter()
+                .find(|ch| ch.channel_id == ch_id)
+                .map(|ch| ch.name.clone())
+                .unwrap_or_else(|| "Direct Message".to_string());
+
+            entries.push(
+                div()
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Badge::new()
+                            .dot()
+                            .color(gpui::green())
+                            .child(Avatar::new().name(&label).small())
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(SUBTEXT))
+                            .child(label),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            entries.push(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_sm()
+                    .text_color(rgb(SUBTEXT))
+                    .child("No members to display")
+                    .into_any_element(),
+            );
+        }
 
         div()
             .w(px(220.0))
@@ -1031,44 +1226,293 @@ impl WhisprApp {
                     .text_sm()
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(TEXT))
-                    .child("Members"),
+                    .child(header),
             )
             .child(
                 div()
                     .flex_1()
                     .overflow_y_scrollbar()
                     .px_2()
-                    .children(personas.iter().map(|p| {
-                        let name = p.display_name.clone();
-                        let presence = self.app_model.read(cx).presence_of(&p.identity_id);
-                        let badge_color = match presence {
-                            Some(0) => gpui::green(),   // Online
-                            Some(1) => gpui::yellow(),  // Idle
-                            Some(2) => gpui::red(),     // DND
-                            _ => gpui::Hsla::default(), // Offline (gray default)
-                        };
-
-                        div()
-                            .px_3()
-                            .py_1()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Badge::new()
-                                    .dot()
-                                    .color(badge_color)
-                                    .child(Avatar::new().name(&name).small())
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(SUBTEXT))
-                                    .child(name),
-                            )
-                    })),
+                    .children(entries),
             )
     }
 
+    // ── Reactions ─────────────────────────────────────────────────────
+
+    fn render_reactions(
+        &mut self,
+        message_id: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let weak_self = cx.entity().downgrade();
+        let reactions = self.app_model.read(cx).reactions_for(&message_id);
+        let current_identity_id = self.app_model.read(cx).session()
+            .map(|s| s.identity_id.clone())
+            .unwrap_or_default();
+        let groups = group_reactions(&reactions, &current_identity_id);
+        let channel_id = self.app_model.read(cx).active_channel_id()
+            .unwrap_or_else(|| "general".into());
+
+        const COMMON_EMOJIS: &[&str] = &[
+            "👍", "❤️", "😄", "🎉", "🚀", "👀", "💯", "🔥", "😢", "🤔", "✨", "🙌", "😂", "👏", "💪", "🎊",
+        ];
+
+        let msg_id_for_groups = message_id.clone();
+        let ch_id_for_groups = channel_id.clone();
+        let weak_for_groups = weak_self.clone();
+
+        div()
+            .flex()
+            .flex_row()
+            .gap_1()
+            .mt_1()
+            .items_center()
+            .children(groups.into_iter().map(move |g| {
+                let msg_id = msg_id_for_groups.clone();
+                let ch_id = ch_id_for_groups.clone();
+                let emoji = g.emoji.clone();
+                let includes_self = g.includes_self;
+                let this = weak_for_groups.clone();
+
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if includes_self { rgba(0xF38BA820) } else { rgb(SURFACE1) })
+                    .border_1()
+                    .border_color(if includes_self { rgb(RED) } else { rgb(SURFACE1) })
+                    .text_color(rgb(TEXT))
+                    .text_sm()
+                    .cursor_pointer()
+                                    .child(format!("{} {}", emoji, g.count))
+                    .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
+                        if let Some(view) = this.upgrade() {
+                            view.update(cx, |this, cx| {
+                                if includes_self {
+                                    this.remove_reaction(msg_id.clone(), emoji.clone(), ch_id.clone(), cx);
+                                } else {
+                                    this.add_reaction(msg_id.clone(), emoji.clone(), ch_id.clone(), cx);
+                                }
+                            });
+                        }
+                    })
+            }))
+            .child(
+                div()
+                    .invisible()
+                    .group_hover("msg-hover", |s| s.visible())
+                    .child(
+                        popover::Popover::new(format!("emoji-picker-{}", message_id))
+                            .anchor(Anchor::BottomLeft)
+                            .trigger(
+                                Button::new(format!("add-reaction-{}", message_id))
+                                    .ghost()
+                                    .with_size(gpui_component::Size::XSmall)
+                                    .label("+"),
+                            )
+                            .content({
+                                let weak_self = weak_self.clone();
+                                let msg_id = message_id.clone();
+                                let ch_id = channel_id.clone();
+                                move |_state, _window, cx| {
+                                    let recent: Vec<String> = if let Some(view) = weak_self.upgrade() {
+                                        view.read_with(cx, |this, _| this.recent_emojis.list().to_vec())
+                                    } else {
+                                        vec![]
+                                    };
+
+                                    div()
+                                        .w(px(280.0))
+                                        .v_flex()
+                                        .gap_2()
+                                        .bg(rgb(SURFACE0))
+                                        .rounded_lg()
+                                        .p_3()
+                                        .when(!recent.is_empty(), |this| {
+                                            this.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .gap_1()
+                                                    .children(recent.iter().map(|emoji| {
+                                                        let e = emoji.clone();
+                                                        let msg = msg_id.clone();
+                                                        let ch = ch_id.clone();
+                                                        let this = weak_self.clone();
+                                                        div()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded_md()
+                                                            .hover(|s| s.bg(rgb(SURFACE1)))
+                                                            .cursor_pointer()
+                                                            .text_lg()
+                                                            .child(e.clone())
+                                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                                if let Some(view) = this.upgrade() {
+                                                                    view.update(cx, |this, cx| {
+                                                                        this.add_reaction(msg.clone(), e.clone(), ch.clone(), cx);
+                                                                    });
+                                                                }
+                                                            })
+                                                    }))
+                                            )
+                                            .child(
+                                                div()
+                                                    .h(px(1.0))
+                                                    .bg(rgb(SURFACE1))
+                                                    .mt_1()
+                                                    .mb_1(),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .grid()
+                                                .grid_cols(6)
+                                                .gap_1()
+                                                .children(COMMON_EMOJIS.iter().map(|emoji| {
+                                                    let e = emoji.to_string();
+                                                    let msg = msg_id.clone();
+                                                    let ch = ch_id.clone();
+                                                    let this = weak_self.clone();
+                                                    div()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .hover(|s| s.bg(rgb(SURFACE1)))
+                                                        .cursor_pointer()
+                                                        .text_lg()
+                                                        .child(e.clone())
+                                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                            if let Some(view) = this.upgrade() {
+                                                                view.update(cx, |this, cx| {
+                                                                    this.add_reaction(msg.clone(), e.clone(), ch.clone(), cx);
+                                                                });
+                                                            }
+                                                        })
+                                                })),
+                                        )
+                                }
+                            }),
+                    ),
+            )
+    }
+
+    fn add_reaction(
+        &mut self,
+        message_id: String,
+        emoji: String,
+        channel_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.app_model.read(cx).core().clone();
+        let persona_id = self.app_model.read(cx).session()
+            .map(|s| s.identity_id.clone())
+            .unwrap_or_default();
+
+        self.recent_emojis.record(&emoji);
+
+        let tokio_handle = self.tokio_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = tokio::task::block_in_place(|| {
+                tokio_handle.block_on(async {
+                    core.add_reaction(&message_id, &persona_id, &emoji, &channel_id).await
+                })
+            });
+            this.update(cx, |_, cx| {
+                cx.notify();
+            }).ok();
+        }).detach();
+
+        cx.notify();
+    }
+
+    fn remove_reaction(
+        &mut self,
+        message_id: String,
+        emoji: String,
+        channel_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.app_model.read(cx).core().clone();
+        let persona_id = self.app_model.read(cx).session()
+            .map(|s| s.identity_id.clone())
+            .unwrap_or_default();
+
+        let tokio_handle = self.tokio_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = tokio::task::block_in_place(|| {
+                tokio_handle.block_on(async {
+                    core.remove_reaction(&message_id, &persona_id, &emoji, &channel_id).await
+                })
+            });
+            this.update(cx, |_, cx| {
+                cx.notify();
+            }).ok();
+        }).detach();
+
+        cx.notify();
+    }
+
+    fn open_dm_with(&mut self, identity_id: String, cx: &mut Context<Self>) {
+        let handle = self.tokio_handle.clone();
+        let core = self.app_model.read(cx).core().clone();
+        let identity_ids = vec![identity_id];
+        let result = tokio::task::block_in_place(|| {
+            handle.block_on(async move {
+                core.open_dm(&identity_ids).await
+            })
+        });
+        if let Ok(channel) = result {
+            let channel_id = channel.channel_id.clone();
+            self.app_model.update(cx, |m, cx| {
+                m.refresh_dm_channels(cx);
+                m.set_active_channel(Some(channel_id), cx);
+            });
+        }
+    }
+}
+
+// ── Mention helpers ─────────────────────────────────────────────────
+
+/// Resolve @mentions in message content to display names.
+///
+/// Parses `@identity_id` patterns, looks up display names from
+/// cached personas, and returns the content with IDs replaced by
+/// display names. If a persona isn't cached, the raw ID is kept.
+pub fn resolve_mention_content(content: &str, persona_names: &HashMap<String, String>) -> String {
+    let matches = parse_mentions(content);
+    if matches.is_empty() {
+        return content.to_string();
+    }
+    let resolved = resolve_mentions(&matches, persona_names);
+    let mut result = String::new();
+    let mut pos = 0;
+    for (m, r) in matches.iter().zip(resolved.iter()) {
+        result.push_str(&content[pos..m.start]);
+        result.push_str("@**");
+        result.push_str(&r.display_name);
+        result.push_str("**");
+        pos = m.end;
+    }
+    result.push_str(&content[pos..]);
+    result
+}
+
+// ── Member list helpers ─────────────────────────────────────────────
+
+/// Map a presence status code to a gpui color.
+///
+/// | Code | Meaning  | Color  |
+/// |------|----------|--------|
+/// | 0    | Online   | green  |
+/// | 1    | Idle     | yellow |
+/// | 2    | DND      | red    |
+/// | _    | Offline  | default |
+pub fn presence_color(status: i32) -> Hsla {
+    match status {
+        0 => gpui::green(),
+        1 => gpui::yellow(),
+        2 => gpui::red(),
+        _ => Hsla::default(),
+    }
 }
