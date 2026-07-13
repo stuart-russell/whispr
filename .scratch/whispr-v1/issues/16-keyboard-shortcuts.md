@@ -1,6 +1,6 @@
 # 16 — Keyboard shortcuts
 
-Status: ready-for-human ✓ scaffolding-complete
+Status: ready-for-human ✓ implemented
 
 ## Parent
 
@@ -26,15 +26,15 @@ Modifier key is `Ctrl` on Linux/Windows, `Cmd` on macOS. The quick-switcher (#16
 
 ## Acceptance criteria
 
-- [ ] Enter sends Message when composer is focused
-- [ ] Shift+Enter inserts newline in composer
-- [ ] Up edits last Message when composer is empty
-- [ ] Escape dismisses edit mode, popovers, and quick-switcher
-- [ ] Ctrl+K / Cmd+K opens quick-switcher popover
-- [ ] Quick-switcher filters Channels/DMs by typed name
-- [ ] Ctrl+Shift+[/] cycles Guilds forward/backward
-- [ ] Ctrl+Tab / Ctrl+Shift+Tab cycles Channels within a Guild
-- [ ] Cmd modifier used on macOS, Ctrl on Linux/Windows
+- [x] Enter sends Message when composer is focused
+- [x] Shift+Enter inserts newline in composer
+- [x] Up edits last Message when composer is empty
+- [x] Escape dismisses edit mode, popovers, and quick-switcher
+- [x] Ctrl+K / Cmd+K opens quick-switcher popover
+- [x] Quick-switcher filters Channels/DMs by typed name
+- [x] Ctrl+Shift+[/] cycles Guilds forward/backward
+- [x] Ctrl+Tab / Ctrl+Shift+Tab cycles Channels within a Guild
+- [x] Cmd modifier used on macOS, Ctrl on Linux/Windows
 
 ## Blocked by
 

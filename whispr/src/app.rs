@@ -555,9 +555,14 @@ impl WhisprApp {
             .bg(cx.theme().colors.background)
             .text_color(cx.theme().colors.foreground)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                // Escape: cancel edit mode or mark channel read
+                let ctrl_or_cmd = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                // Escape: dismiss quick-switcher, cancel edit mode, or mark channel read
                 if event.keystroke.key.as_str() == "escape" {
-                    if this.editing_message_id.is_some() {
+                    if this.show_quick_switcher {
+                        this.show_quick_switcher = false;
+                        this.quick_switcher_input.update(cx, |state, cx| state.set_value("", window, cx));
+                        cx.notify();
+                    } else if this.editing_message_id.is_some() {
                         this.editing_message_id = None;
                         this.composer_input.update(cx, |state, cx| state.set_value("", window, cx));
                     } else {
@@ -578,13 +583,67 @@ impl WhisprApp {
                     this.edit_last_message(window, cx);
                 }
                 // Ctrl+K / Cmd+K: quick switcher
-                if event.keystroke.key.as_str() == "k"
-                    && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
-                {
+                if event.keystroke.key.as_str() == "k" && ctrl_or_cmd {
                     this.show_quick_switcher = true;
                     this.quick_switcher_input
                         .update(cx, |state, cx| state.focus(window, cx));
                     cx.notify();
+                }
+                // Ctrl+Shift+[ / Ctrl+Shift+]: cycle guilds
+                if ctrl_or_cmd && event.keystroke.modifiers.shift
+                    && (event.keystroke.key.as_str() == "[" || event.keystroke.key.as_str() == "]")
+                {
+                    let guilds = this.app_model.read(cx).guilds();
+                    if guilds.len() > 1 {
+                        let current = this.app_model.read(cx).active_guild_id();
+                        let current_idx = current.as_ref()
+                            .and_then(|g| guilds.iter().position(|g2| g2.guild_id == *g));
+                        let next_idx = if event.keystroke.key.as_str() == "]" {
+                            // Next guild
+                            current_idx.map(|i| (i + 1) % guilds.len()).unwrap_or(0)
+                        } else {
+                            // Previous guild
+                            current_idx.map(|i| {
+                                if i == 0 { guilds.len() - 1 } else { i - 1 }
+                            }).unwrap_or(0)
+                        };
+                        let new_guild_id = guilds[next_idx].guild_id.clone();
+                        this.app_model.update(cx, |m, cx| {
+                            m.set_active_guild(Some(new_guild_id.clone()), cx);
+                            // Switch to first channel in the new guild
+                            let channels = m.channels_for(&new_guild_id);
+                            if let Some(first) = channels.first() {
+                                m.set_active_channel(Some(first.channel_id.clone()), cx);
+                            }
+                        });
+                        cx.notify();
+                    }
+                }
+                // Ctrl+Tab / Ctrl+Shift+Tab: cycle channels within guild
+                if ctrl_or_cmd && event.keystroke.key.as_str() == "tab" {
+                    let guild_id = this.app_model.read(cx).active_guild_id();
+                    if let Some(gid) = guild_id {
+                        let channels = this.app_model.read(cx).channels_for(&gid);
+                        if channels.len() > 1 {
+                            let current = this.app_model.read(cx).active_channel_id();
+                            let current_idx = current.as_ref()
+                                .and_then(|c| channels.iter().position(|ch| ch.channel_id == *c));
+                            let next_idx = if event.keystroke.modifiers.shift {
+                                // Previous channel
+                                current_idx.map(|i| {
+                                    if i == 0 { channels.len() - 1 } else { i - 1 }
+                                }).unwrap_or(0)
+                            } else {
+                                // Next channel
+                                current_idx.map(|i| (i + 1) % channels.len()).unwrap_or(0)
+                            };
+                            let new_ch = channels[next_idx].channel_id.clone();
+                            this.app_model.update(cx, |m, cx| {
+                                m.set_active_channel(Some(new_ch), cx);
+                            });
+                            cx.notify();
+                        }
+                    }
                 }
             }))
             .child(
