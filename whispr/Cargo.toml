@@ -15,7 +15,8 @@ echo-proto = { path = "../../echo/crates/echo-proto" }
 gpui = { git = "https://github.com/zed-industries/zed" }
 gpui-component = { git = "https://github.com/longbridge/gpui-component" }
 keyring = "3"
-tokio = { version = "1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+notify-rust = "4"
 
 # Platform-specific dependencies for the GPUI application entry point.
 [target.'cfg(target_os = "linux")'.dependencies]
