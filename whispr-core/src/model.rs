@@ -211,6 +211,27 @@ impl CoreModel {
         Ok(())
     }
 
+    /// Delete a message by ID. Marks it as deleted locally on success.
+    pub async fn delete_message(&self, message_id: &str) -> Result<(), EchoError> {
+        let deleter_id = self
+            .session()
+            .map(|s| s.identity_id.clone())
+            .unwrap_or_default();
+        self.client
+            .messaging()
+            .delete_message(message_id, &deleter_id)
+            .await?;
+        // Mark locally
+        let mut msgs = self.messages.borrow_mut();
+        for channel_msgs in msgs.values_mut() {
+            if let Some(existing) = channel_msgs.iter_mut().find(|m| m.message_id == message_id) {
+                existing.deleted = true;
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Mark a channel as read.
     ///
     /// Stub — the Echo protocol does not yet expose a mark-read RPC.
@@ -695,6 +716,18 @@ pub fn dm_participant(personas: &[Persona], current_identity_id: &str) -> Option
         .cloned()
 }
 
+// ── Message helpers ─────────────────────────────────────────────────
+
+/// Check if a message was authored by the given identity.
+pub fn is_own_message(message: &Message, current_identity_id: &str) -> bool {
+    message.author_identity_id == current_identity_id
+}
+
+/// Check if a message has been edited (revision > 0).
+pub fn is_edited(message: &Message) -> bool {
+    message.revision > 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -903,7 +936,7 @@ mod tests {
             unimplemented!()
         }
         async fn delete_message(&self, _: &str, _: &str) -> Result<(), EchoError> {
-            unimplemented!()
+            Ok(())
         }
         async fn add_reaction(&self, _: &str, _: &str, _: &str, _: &str) -> Result<(), EchoError> {
             Ok(())
@@ -1509,5 +1542,96 @@ mod tests {
         model.add_dm_channel(ch.clone());
         model.add_dm_channel(ch);
         assert_eq!(model.dm_channels().len(), 1);
+    }
+
+    // ── Message helper tests ─────────────────────────────────────────
+
+    #[test]
+    fn is_own_message_true_when_author_matches() {
+        let msg = Message {
+            message_id: "m1".into(),
+            channel_id: "ch1".into(),
+            author_identity_id: "id_self".into(),
+            content: "hello".into(),
+            attachments: vec![],
+            revision: 0,
+            deleted: false,
+        };
+        assert!(is_own_message(&msg, "id_self"));
+    }
+
+    #[test]
+    fn is_own_message_false_when_author_differs() {
+        let msg = Message {
+            message_id: "m1".into(),
+            channel_id: "ch1".into(),
+            author_identity_id: "id_other".into(),
+            content: "hello".into(),
+            attachments: vec![],
+            revision: 0,
+            deleted: false,
+        };
+        assert!(!is_own_message(&msg, "id_self"));
+    }
+
+    #[test]
+    fn is_edited_true_when_revision_positive() {
+        let msg = Message {
+            message_id: "m1".into(),
+            channel_id: "ch1".into(),
+            author_identity_id: "id1".into(),
+            content: "edited".into(),
+            attachments: vec![],
+            revision: 1,
+            deleted: false,
+        };
+        assert!(is_edited(&msg));
+    }
+
+    #[test]
+    fn is_edited_false_when_revision_zero() {
+        let msg = Message {
+            message_id: "m1".into(),
+            channel_id: "ch1".into(),
+            author_identity_id: "id1".into(),
+            content: "original".into(),
+            attachments: vec![],
+            revision: 0,
+            deleted: false,
+        };
+        assert!(!is_edited(&msg));
+    }
+
+    #[tokio::test]
+    async fn delete_message_marks_deleted_locally() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        // Seed a message
+        {
+            let mut msgs = model.messages.borrow_mut();
+            let channel_msgs = msgs.entry("ch1".into()).or_default();
+            channel_msgs.push(Message {
+                message_id: "m1".into(),
+                channel_id: "ch1".into(),
+                author_identity_id: "id_self".into(),
+                content: "hello".into(),
+                attachments: vec![],
+                revision: 0,
+                deleted: false,
+            });
+        }
+        let result = model.delete_message("m1").await;
+        assert!(result.is_ok());
+        let msgs = model.messages.borrow();
+        let msg = msgs.get("ch1").unwrap().iter().find(|m| m.message_id == "m1").unwrap();
+        assert!(msg.deleted);
+    }
+
+    #[tokio::test]
+    async fn delete_message_nonexistent_still_succeeds() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        let result = model.delete_message("nonexistent").await;
+        assert!(result.is_ok());
     }
 }

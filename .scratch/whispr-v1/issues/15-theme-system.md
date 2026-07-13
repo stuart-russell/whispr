@@ -1,6 +1,6 @@
 # 15 — Theme system (dark/light, OS-following, toggle)
 
-Status: ready-for-human ✓ scaffolding-complete
+Status: ready-for-human ✓ implemented
 
 ## Parent
 
@@ -16,13 +16,13 @@ Apply the theme to all existing views — verify that GuildSidebar, ChannelList,
 
 ## Acceptance criteria
 
-- [ ] Dark theme renders correctly across all existing views
-- [ ] Light theme renders correctly across all existing views
-- [ ] OS preference detected on startup, correct theme applied
-- [ ] Theme toggle switches between dark and light
-- [ ] Theme preference persisted via `MessageCache` (survives restart)
-- [ ] Theme definitions are data-driven (permit adding more themes in v2)
-- [ ] gpui-component widgets (buttons, lists, inputs) pick up theme colors
+- [x] Dark theme renders correctly across all existing views
+- [x] Light theme renders correctly across all existing views
+- [x] OS preference detected on startup, correct theme applied
+- [x] Theme toggle switches between dark and light
+- [x] Theme preference persisted via `MessageCache` (survives restart)
+- [x] Theme definitions are data-driven (permit adding more themes in v2)
+- [x] gpui-component widgets (buttons, lists, inputs) pick up theme colors
 
 ## Blocked by
 

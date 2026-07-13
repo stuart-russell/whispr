@@ -1,12 +1,14 @@
 use crate::app_model::{AppModel, ModelEvent};
 use crate::event_handler::{GuiBridgeEvent, GuiEventHandler};
-use gpui::{prelude::FluentBuilder, InteractiveElement as _, Size as GpuiSize, *};
+use echo_sdk::client::GatewayStatus;
+use gpui::{prelude::FluentBuilder, InteractiveElement as _, Size as GpuiSize, WindowAppearance, *};
 use gpui_component::{
     avatar::Avatar,
     badge::Badge,
     button::Button,
     button::ButtonVariants,
     input::{Input, InputEvent, InputState},
+    menu::{ContextMenuExt, PopupMenuItem},
     resizable::{h_resizable, resizable_panel},
     scroll::ScrollableElement,
     scroll::ScrollbarHandle,
@@ -17,20 +19,11 @@ use gpui_component::{
     VirtualListScrollHandle,
     *,
 };
+use gpui_component::{theme::{Theme, ThemeMode}, ActiveTheme};
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 use whispr_core::event_loop::{EventLoop, EventLoopConfig};
 use whispr_core::model::{group_reactions, parse_mentions, resolve_mentions, sorted_member_list, RecentEmojis};
 use whispr_core::session::SessionStore;
-
-// Catppuccin Mocha palette
-const BASE: u32 = 0x1E1E2E;
-const SURFACE0: u32 = 0x313244;
-const SURFACE1: u32 = 0x45475A;
-const SURFACE2: u32 = 0x585B70;
-const TEXT: u32 = 0xCDD6F4;
-const SUBTEXT: u32 = 0xA6ADC8;
-const CRUST: u32 = 0x181825;
-const RED: u32 = 0xF38BA8;
 
 /// Root view.
 pub struct WhisprApp {
@@ -65,6 +58,10 @@ pub struct WhisprApp {
     window_focused: bool,
     // Reactions
     recent_emojis: RecentEmojis,
+    // Theme
+    dark_mode: bool,
+    // Error state
+    send_error: Option<String>,
 }
 
 impl WhisprApp {
@@ -118,6 +115,20 @@ impl WhisprApp {
                 ModelEvent::DmChannelsUpdated => {
                     _cx.notify();
                 }
+                ModelEvent::ActiveGuildChanged => {
+                    // Persist last-selected guild
+                    let guild_id = this.app_model.read(_cx).active_guild_id();
+                    if let Some(cache) = this.app_model.read(_cx).core().cache() {
+                        let _ = cache.set_preference("last_guild_id", guild_id.as_deref().unwrap_or(""));
+                    }
+                }
+                ModelEvent::ActiveChannelChanged => {
+                    // Persist last-selected channel
+                    let channel_id = this.app_model.read(_cx).active_channel_id();
+                    if let Some(cache) = this.app_model.read(_cx).core().cache() {
+                        let _ = cache.set_preference("last_channel_id", channel_id.as_deref().unwrap_or(""));
+                    }
+                }
                 _ => {}
             }
         })
@@ -159,7 +170,20 @@ impl WhisprApp {
             event_loop_started: false,
             window_focused: true,
             recent_emojis: RecentEmojis::new(20),
+            dark_mode: false,
+            send_error: None,
         }
+    }
+
+    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dark_mode = !self.dark_mode;
+        let mode = if self.dark_mode { ThemeMode::Dark } else { ThemeMode::Light };
+        // Persist preference
+        if let Some(cache) = self.app_model.read(cx).core().cache() {
+            let value = if self.dark_mode { "dark" } else { "light" };
+            let _ = cache.set_preference("theme", value);
+        }
+        Theme::change(mode, Some(window), cx);
     }
 
     fn try_auto_restore(&mut self, cx: &mut Context<Self>) {
@@ -200,6 +224,25 @@ impl WhisprApp {
                     this.show_login = false;
                     // Sync projection after login
                     app_model.update(cx, |m, cx| m.re_sync_all(cx));
+                    // Restore last-selected guild/channel from preferences
+                    if let Some(cache) = app_model.read(cx).core().cache() {
+                        let last_guild = cache.get_preference("last_guild_id").ok().flatten()
+                            .filter(|s| !s.is_empty());
+                        let last_channel = cache.get_preference("last_channel_id").ok().flatten()
+                            .filter(|s| !s.is_empty());
+                        if let Some(gid) = last_guild {
+                            let gid_clone = gid.clone();
+                            app_model.update(cx, |m, cx| {
+                                m.set_active_guild(Some(gid_clone), cx);
+                            });
+                        }
+                        if let Some(chid) = last_channel {
+                            let chid_clone = chid.clone();
+                            app_model.update(cx, |m, cx| {
+                                m.set_active_channel(Some(chid_clone), cx);
+                            });
+                        }
+                    }
                 }
                 cx.notify();
             })
@@ -234,8 +277,14 @@ impl WhisprApp {
                     GuiBridgeEvent::GatewayEvent(e) => {
                         cx.update_entity(&app_model, |m, cx| m.process_event(&e, cx));
                     }
-                    GuiBridgeEvent::GatewayStatus(_status) => {
-                        // TODO: update connection status in AppModel
+                    GuiBridgeEvent::GatewayStatus(status) => {
+                        let mapped = match status {
+                            GatewayStatus::Connected => crate::app_model::ConnectionStatus::Connected,
+                            GatewayStatus::Disconnected => crate::app_model::ConnectionStatus::Disconnected,
+                            GatewayStatus::Reconnecting { attempt } => crate::app_model::ConnectionStatus::Reconnecting { attempt },
+                            GatewayStatus::SessionExpired => crate::app_model::ConnectionStatus::SessionExpired,
+                        };
+                        cx.update_entity(&app_model, |m, cx| m.set_connection_status(mapped, cx));
                     }
                     GuiBridgeEvent::Heartbeat => {}
                 }
@@ -247,12 +296,29 @@ impl WhisprApp {
 
 impl Render for WhisprApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Initialize theme based on cached preference or OS preference (once)
+        if !cx.has_global::<Theme>() {
+            // Check cached preference first
+            let cached = self.app_model.read(cx).core().cache()
+                .and_then(|c| c.get_preference("theme").ok().flatten());
+            let mode = match cached.as_deref() {
+                Some("dark") => ThemeMode::Dark,
+                Some("light") => ThemeMode::Light,
+                _ => match window.appearance() {
+                    WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
+                    WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
+                },
+            };
+            self.dark_mode = mode.is_dark();
+            Theme::change(mode, Some(window), cx);
+        }
+
         // Track window focus for desktop notification suppression
         self.window_focused = window.is_window_active();
 
         if !self.auto_restore_attempted {
             self.try_auto_restore(cx);
-            self.render_loading().into_any_element()
+            self.render_loading(cx).into_any_element()
         } else if self.show_login {
             self.render_login(window, cx).into_any_element()
         } else {
@@ -264,13 +330,13 @@ impl Render for WhisprApp {
 // ── Loading screen ───────────────────────────────────────────────────
 
 impl WhisprApp {
-    fn render_loading(&self) -> impl IntoElement {
+    fn render_loading(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .v_flex()
             .size_full()
             .items_center()
             .justify_center()
-            .bg(rgb(BASE))
+            .bg(cx.theme().colors.background)
             .child(Spinner::new().large().color(gpui::blue()))
     }
 }
@@ -286,21 +352,21 @@ impl WhisprApp {
             .w(px(380.0))
             .p_5()
             .gap_4()
-            .bg(rgb(SURFACE0))
+            .bg(cx.theme().colors.secondary)
             .rounded_lg()
             .shadow_lg()
             .child(
                 div()
                     .text_2xl()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(TEXT))
+                    .text_color(cx.theme().colors.foreground)
                     .mb_1()
                     .child("Welcome to Whispr"),
             )
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgb(SUBTEXT))
+                    .text_color(cx.theme().colors.muted)
                     .mb_1()
                     .child("Connect to your Echo server"),
             );
@@ -313,7 +379,7 @@ impl WhisprApp {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(SUBTEXT))
+                        .text_color(cx.theme().colors.muted)
                         .font_weight(FontWeight::MEDIUM)
                         .child("Username or email"),
                 )
@@ -329,7 +395,7 @@ impl WhisprApp {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(SUBTEXT))
+                            .text_color(cx.theme().colors.muted)
                             .font_weight(FontWeight::MEDIUM)
                             .child("Display name"),
                     )
@@ -347,7 +413,7 @@ impl WhisprApp {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(SUBTEXT))
+                        .text_color(cx.theme().colors.muted)
                         .font_weight(FontWeight::MEDIUM)
                         .child("Password"),
                 )
@@ -359,9 +425,9 @@ impl WhisprApp {
             form.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(RED))
+                    .text_color(cx.theme().colors.danger)
                     .p_2()
-                    .bg(rgba(0xF38BA8))
+                    .bg(cx.theme().colors.danger)
                     .rounded_md()
                     .child(err.clone()),
             )
@@ -398,7 +464,7 @@ impl WhisprApp {
         let form = form.child(
             div()
                 .h(px(1.0))
-                .bg(rgb(SURFACE2))
+                .bg(cx.theme().colors.secondary)
                 .my_1(),
         );
         let form = form.child(
@@ -447,7 +513,7 @@ impl WhisprApp {
             .size_full()
             .items_center()
             .justify_center()
-            .bg(rgb(BASE))
+            .bg(cx.theme().colors.background)
             .child(form)
     }
 
@@ -495,6 +561,25 @@ impl WhisprApp {
                         // Start EventLoop and sync projection
                         this.start_event_loop(cx);
                         app_model.update(cx, |m, cx| m.re_sync_all(cx));
+                        // Restore last-selected guild/channel from preferences
+                        if let Some(cache) = app_model.read(cx).core().cache() {
+                            let last_guild = cache.get_preference("last_guild_id").ok().flatten()
+                                .filter(|s| !s.is_empty());
+                            let last_channel = cache.get_preference("last_channel_id").ok().flatten()
+                                .filter(|s| !s.is_empty());
+                            if let Some(gid) = last_guild {
+                                let gid_clone = gid.clone();
+                                app_model.update(cx, |m, cx| {
+                                    m.set_active_guild(Some(gid_clone), cx);
+                                });
+                            }
+                            if let Some(chid) = last_channel {
+                                let chid_clone = chid.clone();
+                                app_model.update(cx, |m, cx| {
+                                    m.set_active_channel(Some(chid_clone), cx);
+                                });
+                            }
+                        }
                     }
                     Err(e) => {
                         this.is_loading = false;
@@ -529,14 +614,26 @@ impl WhisprApp {
 
         let layout = div()
             .size_full()
-            .bg(rgb(BASE))
-            .text_color(rgb(TEXT))
+            .flex()
+            .flex_col()
+            .bg(cx.theme().colors.background)
+            .text_color(cx.theme().colors.foreground)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                // Escape: mark channel read
+                let ctrl_or_cmd = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                // Escape: dismiss quick-switcher, cancel edit mode, or mark channel read
                 if event.keystroke.key.as_str() == "escape" {
-                    let channel_id = this.app_model.read(cx).active_channel_id()
-                        .unwrap_or_else(|| "general".into());
-                    this.app_model.update(cx, |m, _cx| m.core().mark_channel_read(&channel_id));
+                    if this.show_quick_switcher {
+                        this.show_quick_switcher = false;
+                        this.quick_switcher_input.update(cx, |state, cx| state.set_value("", window, cx));
+                        cx.notify();
+                    } else if this.editing_message_id.is_some() {
+                        this.editing_message_id = None;
+                        this.composer_input.update(cx, |state, cx| state.set_value("", window, cx));
+                    } else {
+                        let channel_id = this.app_model.read(cx).active_channel_id()
+                            .unwrap_or_else(|| "general".into());
+                        this.app_model.update(cx, |m, _cx| m.core().mark_channel_read(&channel_id));
+                    }
                 }
                 // Up: edit last message (only when composer is focused and empty)
                 if event.keystroke.key.as_str() == "up"
@@ -550,16 +647,71 @@ impl WhisprApp {
                     this.edit_last_message(window, cx);
                 }
                 // Ctrl+K / Cmd+K: quick switcher
-                if event.keystroke.key.as_str() == "k"
-                    && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
-                {
+                if event.keystroke.key.as_str() == "k" && ctrl_or_cmd {
                     this.show_quick_switcher = true;
                     this.quick_switcher_input
                         .update(cx, |state, cx| state.focus(window, cx));
                     cx.notify();
                 }
+                // Ctrl+Shift+[ / Ctrl+Shift+]: cycle guilds
+                if ctrl_or_cmd && event.keystroke.modifiers.shift
+                    && (event.keystroke.key.as_str() == "[" || event.keystroke.key.as_str() == "]")
+                {
+                    let guilds = this.app_model.read(cx).guilds();
+                    if guilds.len() > 1 {
+                        let current = this.app_model.read(cx).active_guild_id();
+                        let current_idx = current.as_ref()
+                            .and_then(|g| guilds.iter().position(|g2| g2.guild_id == *g));
+                        let next_idx = if event.keystroke.key.as_str() == "]" {
+                            // Next guild
+                            current_idx.map(|i| (i + 1) % guilds.len()).unwrap_or(0)
+                        } else {
+                            // Previous guild
+                            current_idx.map(|i| {
+                                if i == 0 { guilds.len() - 1 } else { i - 1 }
+                            }).unwrap_or(0)
+                        };
+                        let new_guild_id = guilds[next_idx].guild_id.clone();
+                        this.app_model.update(cx, |m, cx| {
+                            m.set_active_guild(Some(new_guild_id.clone()), cx);
+                            // Switch to first channel in the new guild
+                            let channels = m.channels_for(&new_guild_id);
+                            if let Some(first) = channels.first() {
+                                m.set_active_channel(Some(first.channel_id.clone()), cx);
+                            }
+                        });
+                        cx.notify();
+                    }
+                }
+                // Ctrl+Tab / Ctrl+Shift+Tab: cycle channels within guild
+                if ctrl_or_cmd && event.keystroke.key.as_str() == "tab" {
+                    let guild_id = this.app_model.read(cx).active_guild_id();
+                    if let Some(gid) = guild_id {
+                        let channels = this.app_model.read(cx).channels_for(&gid);
+                        if channels.len() > 1 {
+                            let current = this.app_model.read(cx).active_channel_id();
+                            let current_idx = current.as_ref()
+                                .and_then(|c| channels.iter().position(|ch| ch.channel_id == *c));
+                            let next_idx = if event.keystroke.modifiers.shift {
+                                // Previous channel
+                                current_idx.map(|i| {
+                                    if i == 0 { channels.len() - 1 } else { i - 1 }
+                                }).unwrap_or(0)
+                            } else {
+                                // Next channel
+                                current_idx.map(|i| (i + 1) % channels.len()).unwrap_or(0)
+                            };
+                            let new_ch = channels[next_idx].channel_id.clone();
+                            this.app_model.update(cx, |m, cx| {
+                                m.set_active_channel(Some(new_ch), cx);
+                            });
+                            cx.notify();
+                        }
+                    }
+                }
             }))
             .child(
+                div().flex_1().child(
                 h_resizable("main-layout")
                     .child(
                         resizable_panel()
@@ -583,7 +735,7 @@ impl WhisprApp {
                                     .h_full()
                                     .flex()
                                     .flex_col()
-                                    .bg(rgb(SURFACE0))
+                                    .bg(cx.theme().colors.secondary)
                                     .child(self.render_message_list(window, cx))
                                     .child(self.render_composer(&channel_name, cx, window)),
                             )
@@ -595,7 +747,10 @@ impl WhisprApp {
                             .flex_none()
                             .child(self.render_member_list(cx))
                     )
-            );
+                )
+            )
+            .child(self.render_connection_status(cx))
+            .child(self.render_send_error(cx));
 
         // Quick switcher dialog overlay
         if self.show_quick_switcher {
@@ -624,7 +779,7 @@ impl WhisprApp {
                 .overflow_y_scrollbar()
                 .child(
                     div()
-                        .text_color(rgb(SUBTEXT))
+                        .text_color(cx.theme().colors.muted)
                         .child("No messages yet. Type below to start chatting."),
                 )
                 .into_any_element();
@@ -690,14 +845,70 @@ impl WhisprApp {
                                 msgs.get(ix).map(|msg| {
                                     let author = msg.author_identity_id.clone();
                                     let is_deleted = msg.deleted;
+                                    let identity_id = this.app_model.read(_cx).session().map(|s| s.identity_id).unwrap_or_default();
+                                    let is_own = msg.author_identity_id == identity_id;
+                                    let entity = _cx.entity().clone();
+                                    let msg_id = msg.message_id.clone();
+                                    let msg_content = msg.content.clone();
 
                                     div()
                                         .id(format!("msg-{ix}"))
                                         .py_2()
                                         .px_3()
                                         .rounded_md()
-                                        .hover(|style| style.bg(rgba(0x45475A)))
+                                        .hover(|style| style.bg(_cx.theme().colors.muted))
                                         .group("msg-hover")
+                                        .context_menu(move |menu, _window, _cx| {
+                                            let menu = menu.separator();
+                                            let menu = if is_own {
+                                                let e = entity.clone();
+                                                let mid = msg_id.clone();
+                                                let mc = msg_content.clone();
+                                                let menu = menu.item(
+                                                    PopupMenuItem::new("Edit")
+                                                        .on_click(move |_, window, app| {
+                                                            let mid = mid.clone();
+                                                            let mc = mc.clone();
+                                                            let e = e.clone();
+                                                            app.update_entity(&e, move |this, cx| {
+                                                                this.editing_message_id = Some(mid);
+                                                                this.composer_input.update(cx, |state, cx| {
+                                                                    state.set_value(&mc, window, cx);
+                                                                });
+                                                            });
+                                                        })
+                                                );
+                                                let mid_del = msg_id.clone();
+                                                let e_del = entity.clone();
+                                                menu.item(
+                                                    PopupMenuItem::new("Delete")
+                                                        .on_click(move |_, _window, app| {
+                                                            let mid = mid_del.clone();
+                                                            let e = e_del.clone();
+                                                            app.update_entity(&e, move |this, cx| {
+                                                                let core = this.app_model.read(cx).core().clone();
+                                                                let message_id = mid.clone();
+                                                                let tokio_handle = this.tokio_handle.clone();
+                                                                cx.spawn(async move |_this, _cx| {
+                                                                    let _ = tokio::task::block_in_place(|| {
+                                                                        tokio_handle.block_on(async { core.delete_message(&message_id).await })
+                                                                    });
+                                                                }).detach();
+                                                            });
+                                                        })
+                                                )
+                                            } else {
+                                                menu
+                                            };
+                                            let menu = menu.separator();
+                                            let mc2 = std::rc::Rc::new(msg_content.clone());
+                                            menu.item(
+                                                PopupMenuItem::new("Copy Text")
+                                                    .on_click(move |_, _window, app| {
+                                                        app.write_to_clipboard(ClipboardItem::new_string((*mc2).clone()));
+                                                    })
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .flex()
@@ -708,13 +919,13 @@ impl WhisprApp {
                                                     div()
                                                         .text_sm()
                                                         .font_weight(FontWeight::BOLD)
-                                                        .text_color(rgb(TEXT))
-                                                        .child(author),
+                                                         .text_color(_cx.theme().colors.foreground)
+                                                         .child(author),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_xs()
-                                                        .text_color(rgb(SUBTEXT))
+                                                        .text_color(_cx.theme().colors.muted)
                                                         .child("now"),
                                                 ),
                                         )
@@ -724,17 +935,30 @@ impl WhisprApp {
                                                 .mt_1()
                                                 .child(if is_deleted {
                                                     div()
-                                                        .text_color(rgb(SUBTEXT))
+                                                        .text_color(_cx.theme().colors.muted)
                                                         .child("[message deleted]")
                                                         .into_any_element()
                                                 } else {
                                                     let persona_names = this.app_model.read(_cx).persona_display_names();
                                                     let display_content = resolve_mention_content(&msg.content, &persona_names);
-                                                    TextView::markdown(
-                                                        format!("msg-md-{ix}"),
-                                                        display_content,
-                                                    )
-                                                    .into_any_element()
+                                                    let edited = msg.revision > 0;
+                                                    div()
+                                                        .child(
+                                                            TextView::markdown(
+                                                                format!("msg-md-{ix}"),
+                                                                display_content,
+                                                            )
+                                                        )
+                                                        .when(edited, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(_cx.theme().colors.muted)
+                                                                    .italic()
+                                                                    .child(" (edited)")
+                                                            )
+                                                        })
+                                                        .into_any_element()
                                                 }),
                                         )
                                         .child(this.render_reactions(msg.message_id.clone(), _cx))
@@ -790,9 +1014,9 @@ impl WhisprApp {
             .flex_row()
             .items_end()
             .gap_2()
-            .bg(rgb(BASE))
+            .bg(cx.theme().colors.background)
             .border_t_1()
-            .border_color(rgb(SURFACE1))
+            .border_color(cx.theme().colors.border)
             .child(
                 div()
                     .flex_1()
@@ -824,31 +1048,42 @@ impl WhisprApp {
             return;
         }
 
-        // Clear the composer
-        self.composer_input
-            .update(cx, |state, cx| state.set_value("", window, cx));
+        // Clear error state from previous attempt
+        self.send_error = None;
 
         // Get Arc<CoreModel> for the async SDK call
         let core = self.app_model.read(cx).core().clone();
 
         // If editing, send edit; otherwise send new message
         if let Some(message_id) = self.editing_message_id.take() {
+            // Clear the composer for edit
+            self.composer_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
             let tokio_handle = self.tokio_handle.clone();
             cx.spawn(async move |_this, _cx| {
-                let _ = tokio::task::block_in_place(|| {
+                let result = tokio::task::block_in_place(|| {
                     tokio_handle.block_on(async { core.edit_message(&message_id, &text).await })
                 });
+                if let Err(e) = result {
+                    eprintln!("Edit message failed: {e}");
+                }
             })
             .detach();
         } else {
             let app_model = self.app_model.clone();
             let tokio_handle = self.tokio_handle.clone();
-            cx.spawn(async move |_this, _cx| {
-                let channel_id = app_model.read_with(_cx, |m, _| m.active_channel_id())
+            cx.spawn(async move |this, cx| {
+                let channel_id = app_model.read_with(cx, |m, _| m.active_channel_id())
                     .unwrap_or_else(|| "general".into());
-                let _ = tokio::task::block_in_place(|| {
+                let result = tokio::task::block_in_place(|| {
                     tokio_handle.block_on(async { core.send_message(&channel_id, &text).await })
                 });
+                if let Err(e) = result {
+                    this.update(cx, |this, cx| {
+                        this.send_error = Some(format!("Send failed — {e}: {text}"));
+                        cx.notify();
+                    }).ok();
+                }
             })
             .detach();
         }
@@ -909,7 +1144,7 @@ impl WhisprApp {
                 div()
                     .w(px(480.0))
                     .max_h(px(400.0))
-                    .bg(rgb(SURFACE0))
+                    .bg(cx.theme().colors.secondary)
                     .rounded_lg()
                     .shadow_lg()
                     .v_flex()
@@ -921,7 +1156,7 @@ impl WhisprApp {
                         div()
                             .p_3()
                             .border_b_1()
-                            .border_color(rgb(SURFACE1))
+                            .border_color(cx.theme().colors.border)
                             .child(Input::new(&self.quick_switcher_input)),
                     )
                     .child(
@@ -968,14 +1203,14 @@ impl WhisprApp {
         div()
             .w(px(56.0))
             .h_full()
-            .bg(rgb(CRUST))
+            .bg(cx.theme().colors.secondary)
             .flex()
             .flex_col()
             .items_center()
             .pt_3()
             .gap_2()
             .border_r_1()
-            .border_color(rgb(SURFACE0))
+            .border_color(cx.theme().colors.secondary)
             .children(
                 guilds.iter().map(move |guild| {
                     let id = guild.guild_id.clone();
@@ -1005,7 +1240,7 @@ impl WhisprApp {
             .child(if is_empty {
                 div()
                     .text_xs()
-                    .text_color(rgb(SUBTEXT))
+                    .text_color(cx.theme().colors.muted)
                     .pt_2()
                     .child("No guilds")
             } else {
@@ -1037,11 +1272,11 @@ impl WhisprApp {
         div()
             .w(px(220.0))
             .h_full()
-            .bg(rgb(BASE))
+            .bg(cx.theme().colors.background)
             .flex()
             .flex_col()
             .border_r_1()
-            .border_color(rgb(SURFACE0))
+            .border_color(cx.theme().colors.secondary)
             .child(
                 div()
                     .flex_1()
@@ -1054,7 +1289,7 @@ impl WhisprApp {
                             .pb_2()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(cx.theme().colors.foreground)
                             .child("Direct Messages"),
                     )
                     .child(
@@ -1088,7 +1323,7 @@ impl WhisprApp {
                             .pb_2()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(cx.theme().colors.foreground)
                             .child(guild_label),
                     )
                     .child(
@@ -1118,6 +1353,68 @@ impl WhisprApp {
                             })),
                     ),
             )
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(cx.theme().colors.border)
+                    .child({
+                        let weak_self = cx.entity().downgrade();
+                        let dark_mode = self.dark_mode;
+                        let label = if dark_mode { "☀ Light Mode" } else { "🌙 Dark Mode" };
+                        Button::new("theme-toggle")
+                            .link()
+                            .label(label)
+                            .on_click(move |_event, window, cx| {
+                                if let Some(view) = weak_self.upgrade() {
+                                    view.update(cx, |this, cx| {
+                                        this.toggle_theme(window, cx);
+                                    });
+                                }
+                            })
+                    }),
+            )
+    }
+
+    fn render_connection_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::app_model::ConnectionStatus;
+        let status = self.app_model.read(cx).connection_status();
+        let (text, color) = match status {
+            ConnectionStatus::Disconnected => ("Disconnected".into(), cx.theme().colors.muted),
+            ConnectionStatus::Connecting => ("Connecting...".into(), cx.theme().colors.muted),
+            ConnectionStatus::Connected => ("Connected".into(), cx.theme().colors.muted),
+            ConnectionStatus::Reconnecting { attempt } => (
+                format!("Reconnecting (attempt {attempt})..."),
+                cx.theme().colors.secondary_foreground,
+            ),
+            ConnectionStatus::SessionExpired => (
+                "Session expired — please re-login".into(),
+                cx.theme().colors.danger,
+            ),
+        };
+        div()
+            .px_3()
+            .py_1()
+            .text_xs()
+            .border_t_1()
+            .border_color(cx.theme().colors.border)
+            .text_color(color)
+            .child(text)
+    }
+
+    fn render_send_error(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(ref error) = self.send_error {
+            div()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .bg(cx.theme().colors.danger)
+                .text_color(gpui::white())
+                .child(error.clone())
+        } else {
+            div()
+        }
     }
 
     fn render_member_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1155,7 +1452,7 @@ impl WhisprApp {
                         .child(
                             div()
                                 .text_sm()
-                                .text_color(rgb(SUBTEXT))
+                                .text_color(cx.theme().colors.muted)
                                 .child(name),
                         )
                         .on_mouse_down(MouseButton::Right, move |_event, _window, cx| {
@@ -1193,7 +1490,7 @@ impl WhisprApp {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(SUBTEXT))
+                            .text_color(cx.theme().colors.muted)
                             .child(label),
                     )
                     .into_any_element(),
@@ -1204,7 +1501,7 @@ impl WhisprApp {
                     .px_3()
                     .py_1()
                     .text_sm()
-                    .text_color(rgb(SUBTEXT))
+                    .text_color(cx.theme().colors.muted)
                     .child("No members to display")
                     .into_any_element(),
             );
@@ -1213,11 +1510,11 @@ impl WhisprApp {
         div()
             .w(px(220.0))
             .h_full()
-            .bg(rgb(BASE))
+            .bg(cx.theme().colors.background)
             .flex()
             .flex_col()
             .border_l_1()
-            .border_color(rgb(SURFACE0))
+            .border_color(cx.theme().colors.secondary)
             .child(
                 div()
                     .px_3()
@@ -1225,7 +1522,7 @@ impl WhisprApp {
                     .pb_2()
                     .text_sm()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(TEXT))
+                    .text_color(cx.theme().colors.foreground)
                     .child(header),
             )
             .child(
@@ -1278,10 +1575,10 @@ impl WhisprApp {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .bg(if includes_self { rgba(0xF38BA820) } else { rgb(SURFACE1) })
+                    .bg(if includes_self { cx.theme().colors.danger } else { cx.theme().colors.border })
                     .border_1()
-                    .border_color(if includes_self { rgb(RED) } else { rgb(SURFACE1) })
-                    .text_color(rgb(TEXT))
+                    .border_color(if includes_self { cx.theme().colors.danger } else { cx.theme().colors.border })
+                    .text_color(cx.theme().colors.foreground)
                     .text_sm()
                     .cursor_pointer()
                                     .child(format!("{} {}", emoji, g.count))
@@ -1325,7 +1622,7 @@ impl WhisprApp {
                                         .w(px(280.0))
                                         .v_flex()
                                         .gap_2()
-                                        .bg(rgb(SURFACE0))
+                                        .bg(cx.theme().colors.secondary)
                                         .rounded_lg()
                                         .p_3()
                                         .when(!recent.is_empty(), |this| {
@@ -1343,7 +1640,7 @@ impl WhisprApp {
                                                             .px_2()
                                                             .py_1()
                                                             .rounded_md()
-                                                            .hover(|s| s.bg(rgb(SURFACE1)))
+                                                            .hover(|s| s.bg(cx.theme().colors.border))
                                                             .cursor_pointer()
                                                             .text_lg()
                                                             .child(e.clone())
@@ -1359,7 +1656,7 @@ impl WhisprApp {
                                             .child(
                                                 div()
                                                     .h(px(1.0))
-                                                    .bg(rgb(SURFACE1))
+                                                    .bg(cx.theme().colors.border)
                                                     .mt_1()
                                                     .mb_1(),
                                             )
@@ -1378,7 +1675,7 @@ impl WhisprApp {
                                                         .px_2()
                                                         .py_1()
                                                         .rounded_md()
-                                                        .hover(|s| s.bg(rgb(SURFACE1)))
+                                                        .hover(|s| s.bg(cx.theme().colors.border))
                                                         .cursor_pointer()
                                                         .text_lg()
                                                         .child(e.clone())

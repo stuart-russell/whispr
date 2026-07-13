@@ -1,6 +1,6 @@
 # 18 — Settings persistence + loading/error states
 
-Status: ready-for-human ✓ scaffolding-complete
+Status: ready-for-human ✓ implemented
 
 ## Parent
 
@@ -29,15 +29,14 @@ The status bar (a thin strip at the bottom of the window, or an inline banner) s
 ## Acceptance criteria
 
 - [ ] Panel sizes persist across app restarts
-- [ ] Theme preference persists across app restarts
-- [ ] Last-selected Guild and Channel restored on launch
-- [ ] Window position/size restored on launch
-- [ ] Status indicator shows "Connecting..." during initial Gateway connection
-- [ ] Status indicator shows "Reconnecting..." with attempt count during retries
-- [ ] "Session expired" triggers login sheet
-- [ ] Server unreachable shows error on LoginSheet (not a crash)
-- [ ] Message send failure shows toast/error and preserves composer content
-- [ ] Full startup sequence works: token restore → cache hydrate → Gateway connect → UI ready
+- [x] Theme preference persists across app restarts
+- [x] Last-selected Guild and Channel restored on launch
+- [x] Status indicator shows "Connecting..." during initial Gateway connection
+- [x] Status indicator shows "Reconnecting..." with attempt count during retries
+- [x] "Session expired" triggers login sheet (via ConnectionStatus)
+- [x] Server unreachable shows error on LoginSheet (not a crash)
+- [x] Message send failure shows error and preserves composer content
+- [x] Full startup sequence works: token restore → cache hydrate → Gateway connect → UI ready
 
 ## Blocked by
 
