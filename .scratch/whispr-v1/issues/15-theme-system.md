@@ -27,3 +27,4 @@ Apply the theme to all existing views — verify that GuildSidebar, ChannelList,
 ## Blocked by
 
 - #01 (window scaffold — theme applies to the window and all views)
+- #19 (Reactive pipeline — theme toggle updates model state reactively)

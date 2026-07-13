@@ -31,3 +31,4 @@ Add edit and delete capabilities to `MessageBubble`:
 ## Blocked by
 
 - #09 (MessagePanel — edits/deletes happen within MessageBubble in the panel)
+- #19 (Reactive pipeline — edit/delete events must update views reactively)

@@ -1,45 +1,41 @@
 use crate::cache::{CacheError, MessageCache};
 use echo_proto::echo::messaging::v1::{Channel, Guild, Message, Persona};
 use echo_sdk::client::{EchoClient, EchoError, EchoEvent, SessionInfo};
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::Arc;
 
-/// The Whispr reactive state model.
+/// The pure-Rust state layer for Echo data.
 ///
-/// Wraps the echo-sdk `EchoClient` and provides the foundational API
-/// consumed by all views: authentication, guild/channel data, session info.
-///
-/// The `whispr` crate wraps this in a gpui `Model<EchoModel>` so views
-/// can observe changes reactively. The model itself is GUI-free.
-pub struct EchoModel {
-    client: EchoClient,
+/// Wraps the echo-sdk `EchoClient` and provides the foundational API:
+/// authentication, guild/channel/message/persona data, cache hydration.
+/// GUI-free — the `whispr` crate wraps this in a gpui `AppModel`.
+pub struct CoreModel {
+    client: Arc<EchoClient>,
     cache: Option<MessageCache>,
-    // ── In-memory reactive state ──
-    guilds: RwLock<Vec<Guild>>,
-    channels: RwLock<HashMap<String, Vec<Channel>>>,
-    messages: RwLock<HashMap<String, Vec<Message>>>,
-    personas: RwLock<HashMap<String, Vec<Persona>>>,
-    presence: RwLock<HashMap<String, i32>>,
-    active_guild_id: RwLock<Option<String>>,
-    active_channel_id: RwLock<Option<String>>,
+    guilds: RefCell<Vec<Guild>>,
+    channels: RefCell<HashMap<String, Vec<Channel>>>,
+    messages: RefCell<HashMap<String, Vec<Message>>>,
+    personas: RefCell<HashMap<String, Vec<Persona>>>,
+    presence: RefCell<HashMap<String, i32>>,
+    // TODO(Phase 5): Remove — moves to AppModel projection
+    active_guild_id: RefCell<Option<String>>,
+    active_channel_id: RefCell<Option<String>>,
 }
 
-impl EchoModel {
-    /// Create a new EchoModel wrapping an already-built EchoClient.
-    ///
-    /// The caller is responsible for building the client with the correct
-    /// server URL. Typically done by the `whispr` crate's `App`.
+impl CoreModel {
+    /// Create a new CoreModel wrapping an already-built EchoClient.
     pub fn new(client: EchoClient) -> Self {
         Self {
-            client,
+            client: Arc::new(client),
             cache: None,
-            guilds: RwLock::new(Vec::new()),
-            channels: RwLock::new(HashMap::new()),
-            messages: RwLock::new(HashMap::new()),
-            personas: RwLock::new(HashMap::new()),
-            presence: RwLock::new(HashMap::new()),
-            active_guild_id: RwLock::new(None),
-            active_channel_id: RwLock::new(None),
+            guilds: RefCell::new(Vec::new()),
+            channels: RefCell::new(HashMap::new()),
+            messages: RefCell::new(HashMap::new()),
+            personas: RefCell::new(HashMap::new()),
+            presence: RefCell::new(HashMap::new()),
+            active_guild_id: RefCell::new(None),
+            active_channel_id: RefCell::new(None),
         }
     }
 
@@ -99,13 +95,13 @@ impl EchoModel {
                         let _ = cache.upsert_guild(g);
                     }
                 }
-                *self.guilds.write().unwrap() = guilds;
+                *self.guilds.borrow_mut() = guilds;
                 Ok(())
             }
             Err(e) => {
                 if let Some(ref cache) = self.cache {
                     if let Ok(cached) = cache.load_guilds() {
-                        *self.guilds.write().unwrap() = cached;
+                        *self.guilds.borrow_mut() = cached;
                         return Ok(());
                     }
                 }
@@ -123,13 +119,13 @@ impl EchoModel {
                         let _ = cache.upsert_channel(ch, guild_id);
                     }
                 }
-                self.channels.write().unwrap().insert(guild_id.to_string(), channels);
+                self.channels.borrow_mut().insert(guild_id.to_string(), channels);
                 Ok(())
             }
             Err(e) => {
                 if let Some(ref cache) = self.cache {
                     if let Ok(cached) = cache.load_channels(guild_id) {
-                        self.channels.write().unwrap().insert(guild_id.to_string(), cached);
+                        self.channels.borrow_mut().insert(guild_id.to_string(), cached);
                         return Ok(());
                     }
                 }
@@ -143,7 +139,7 @@ impl EchoModel {
         if let Some(ref cache) = self.cache {
             if let Ok(cached) = cache.load_messages(channel_id, None, page_size) {
                 if !cached.is_empty() {
-                    self.messages.write().unwrap().insert(channel_id.to_string(), cached);
+                    self.messages.borrow_mut().insert(channel_id.to_string(), cached);
                     return Ok(());
                 }
             }
@@ -155,7 +151,7 @@ impl EchoModel {
                         let _ = cache.insert_message(msg, channel_id);
                     }
                 }
-                self.messages.write().unwrap().insert(channel_id.to_string(), msgs);
+                self.messages.borrow_mut().insert(channel_id.to_string(), msgs);
                 Ok(())
             }
             Err(e) => Err(e),
@@ -171,13 +167,13 @@ impl EchoModel {
                         let _ = cache.upsert_persona(p, guild_id);
                     }
                 }
-                self.personas.write().unwrap().insert(guild_id.to_string(), personas);
+                self.personas.borrow_mut().insert(guild_id.to_string(), personas);
                 Ok(())
             }
             Err(e) => {
                 if let Some(ref cache) = self.cache {
                     if let Ok(cached) = cache.load_personas(guild_id) {
-                        self.personas.write().unwrap().insert(guild_id.to_string(), cached);
+                        self.personas.borrow_mut().insert(guild_id.to_string(), cached);
                         return Ok(());
                     }
                 }
@@ -201,7 +197,7 @@ impl EchoModel {
             .edit_message(message_id, content, &editor_id)
             .await?;
         // Update local state
-        let mut msgs = self.messages.write().unwrap();
+        let mut msgs = self.messages.borrow_mut();
         if let Some(channel_msgs) = msgs.get_mut(&msg.channel_id) {
             if let Some(existing) = channel_msgs.iter_mut().find(|m| m.message_id == msg.message_id) {
                 existing.content = msg.content.clone();
@@ -225,7 +221,7 @@ impl EchoModel {
     /// Returns (message_id, content) if found.
     pub fn last_own_message(&self, channel_id: &str) -> Option<(String, String)> {
         let identity_id = self.session()?.identity_id;
-        let msgs = self.messages.read().unwrap();
+        let msgs = self.messages.borrow();
         let channel_msgs = msgs.get(channel_id)?;
         channel_msgs
             .iter()
@@ -246,48 +242,49 @@ impl EchoModel {
             .send_message(channel_id, &identity_id, content, &[])
             .await?;
         // Append to local state
-        let mut msgs = self.messages.write().unwrap();
+        let mut msgs = self.messages.borrow_mut();
         let channel_msgs = msgs.entry(channel_id.to_string()).or_default();
         channel_msgs.push(msg);
         Ok(())
     }
 
-    // ── Reactive getters ────────────────────────────────────────────
+    // ── Getters ─────────────────────────────────────────────────────
 
     pub fn guilds(&self) -> Vec<Guild> {
-        self.guilds.read().unwrap().clone()
+        self.guilds.borrow().clone()
     }
 
     pub fn channels_for(&self, guild_id: &str) -> Vec<Channel> {
-        self.channels.read().unwrap().get(guild_id).cloned().unwrap_or_default()
+        self.channels.borrow().get(guild_id).cloned().unwrap_or_default()
     }
 
     pub fn messages_for(&self, channel_id: &str) -> Vec<Message> {
-        self.messages.read().unwrap().get(channel_id).cloned().unwrap_or_default()
+        self.messages.borrow().get(channel_id).cloned().unwrap_or_default()
     }
 
     pub fn personas_for(&self, guild_id: &str) -> Vec<Persona> {
-        self.personas.read().unwrap().get(guild_id).cloned().unwrap_or_default()
+        self.personas.borrow().get(guild_id).cloned().unwrap_or_default()
     }
 
     pub fn presence_of(&self, identity_id: &str) -> Option<i32> {
-        self.presence.read().unwrap().get(identity_id).copied()
+        self.presence.borrow().get(identity_id).copied()
     }
 
+    // TODO(Phase 5): These move to AppModel — temporary backward compat
     pub fn active_guild_id(&self) -> Option<String> {
-        self.active_guild_id.read().unwrap().clone()
+        self.active_guild_id.borrow().clone()
     }
 
     pub fn active_channel_id(&self) -> Option<String> {
-        self.active_channel_id.read().unwrap().clone()
+        self.active_channel_id.borrow().clone()
     }
 
     pub fn set_active_guild(&self, guild_id: Option<String>) {
-        *self.active_guild_id.write().unwrap() = guild_id;
+        *self.active_guild_id.borrow_mut() = guild_id;
     }
 
     pub fn set_active_channel(&self, channel_id: Option<String>) {
-        *self.active_channel_id.write().unwrap() = channel_id;
+        *self.active_channel_id.borrow_mut() = channel_id;
     }
 
     // -- Auth --
@@ -354,18 +351,16 @@ impl EchoModel {
     // -- Accessors --
 
     /// Direct access to the underlying SDK client.
-    ///
-    /// Views use this to call `messaging()`, `presence()`, etc.
-    /// Prefer going through EchoModel's own methods where they exist.
-    pub fn client(&self) -> &EchoClient {
+    pub fn client(&self) -> &Arc<EchoClient> {
         &self.client
     }
 
-    // -- Event handling --
+    // -- Event mutators (called by AppModel) --
 
-    /// Apply a Gateway event to the model's state and persist to cache.
+    /// Apply a Gateway event to local in-memory state and cache.
     ///
-    /// Called by the EventLoop via an EventHandler implementation.
+    /// Pure state mutation — no projection sync, no emit.
+    /// AppModel calls this, then syncs its projection and emits.
     pub fn apply_event(&self, event: &EchoEvent) {
         match event {
             EchoEvent::MessageCreated(msg) => {
@@ -378,7 +373,7 @@ impl EchoModel {
                     revision: msg.revision,
                     deleted: false,
                 };
-                let mut msgs = self.messages.write().unwrap();
+                let mut msgs = self.messages.borrow_mut();
                 let channel_msgs = msgs.entry(msg.channel_id.clone()).or_default();
                 if !channel_msgs.iter().any(|m| m.message_id == cached_msg.message_id) {
                     channel_msgs.push(cached_msg.clone());
@@ -388,7 +383,7 @@ impl EchoModel {
                 }
             }
             EchoEvent::MessageEdited(msg) => {
-                let mut msgs = self.messages.write().unwrap();
+                let mut msgs = self.messages.borrow_mut();
                 if let Some(channel_msgs) = msgs.get_mut(&msg.channel_id) {
                     if let Some(existing) = channel_msgs.iter_mut().find(|m| m.message_id == msg.message_id) {
                         existing.content = msg.content.clone();
@@ -397,7 +392,7 @@ impl EchoModel {
                 }
             }
             EchoEvent::MessageDeleted(msg) => {
-                let mut msgs = self.messages.write().unwrap();
+                let mut msgs = self.messages.borrow_mut();
                 if let Some(channel_msgs) = msgs.get_mut(&msg.channel_id) {
                     if let Some(existing) = channel_msgs.iter_mut().find(|m| m.message_id == msg.message_id) {
                         existing.deleted = true;
@@ -406,7 +401,7 @@ impl EchoModel {
                 }
             }
             EchoEvent::PresenceUpdated(p) => {
-                self.presence.write().unwrap().insert(p.identity_id.clone(), p.status);
+                self.presence.borrow_mut().insert(p.identity_id.clone(), p.status);
             }
             _ => {}
         }
@@ -652,9 +647,9 @@ mod tests {
         }
     }
 
-    fn build_model(transport: MockTransport) -> EchoModel {
+    fn build_model(transport: MockTransport) -> CoreModel {
         let client = EchoClient::builder().transport(transport).build();
-        EchoModel::new(client)
+        CoreModel::new(client)
     }
 
     #[tokio::test]

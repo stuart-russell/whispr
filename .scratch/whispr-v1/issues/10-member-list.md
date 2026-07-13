@@ -29,3 +29,4 @@ For DMs: the member list shows the other participant with their Presence.
 - #02 (EchoModel — needs Persona and Presence data)
 - #05 (MainLayout — renders inside the right dock panel)
 - #07 (EventLoop — Presence updates arrive via Gateway events)
+- #19 (Reactive pipeline — presence must update reactively via ModelEvent)

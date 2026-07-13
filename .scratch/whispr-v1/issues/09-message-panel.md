@@ -35,3 +35,4 @@ Load Messages on Channel switch: call `EchoModel` to fetch Messages for the sele
 - #05 (MainLayout — renders inside the center dock panel)
 - #06 (MessageCache — Messages loaded from cache on Channel switch)
 - #07 (EventLoop — incoming Messages arrive via Gateway events)
+- #19 (Reactive pipeline — messages must update reactively via ModelEvent)
