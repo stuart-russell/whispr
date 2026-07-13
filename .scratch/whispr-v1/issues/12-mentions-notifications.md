@@ -28,3 +28,4 @@ Two features sharing the mention detection pipeline:
 ## Blocked by
 
 - #09 (MessagePanel — mentions render in MessageBubble, notifications triggered from incoming Messages)
+- #19 (Reactive pipeline — mentions and notifications depend on live message events)

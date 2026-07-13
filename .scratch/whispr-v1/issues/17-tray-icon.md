@@ -28,3 +28,4 @@ Use gpui's window event handling (`WindowEvent::Close` intercepted). On macOS, d
 ## Blocked by
 
 - #01 (window scaffold — need window lifecycle events to hook into)
+- #19 (Reactive pipeline — connection status updates flow through AppModel)

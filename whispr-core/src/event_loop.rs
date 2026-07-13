@@ -86,6 +86,21 @@ impl EventLoop {
         }
     }
 
+    /// Create from an already-wrapped `Arc<EchoClient>`, avoiding a double-wrap.
+    pub fn new_from_arc(
+        client: Arc<EchoClient>,
+        handler: impl EventHandler,
+        config: EventLoopConfig,
+    ) -> Self {
+        Self {
+            client,
+            handler: Arc::new(handler),
+            config,
+            subscriptions: Arc::new(Mutex::new(Vec::new())),
+            state: Arc::new(Mutex::new(EventLoopState::Stopped)),
+        }
+    }
+
     /// Start the event loop. Spawns two concurrent tasks:
     /// 1. Event processor — reads events, calls `handler.on_event()`
     /// 2. Status monitor — reads status, calls `handler.on_gateway_status()`,

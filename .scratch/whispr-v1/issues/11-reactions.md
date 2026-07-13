@@ -28,3 +28,4 @@ Add reaction support to `MessageBubble`:
 ## Blocked by
 
 - #09 (MessagePanel — Reactions render on MessageBubble within the panel)
+- #19 (Reactive pipeline — reactions must update reactively via ModelEvent)

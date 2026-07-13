@@ -40,3 +40,4 @@ Modifier key is `Ctrl` on Linux/Windows, `Cmd` on macOS. The quick-switcher (#16
 
 - #05 (MainLayout — shortcuts operate within the panel layout)
 - #08 (Guild/Channel nav — quick-switcher needs Channel/DM data)
+- #19 (Reactive pipeline — guild/channel cycling updates active state reactively)

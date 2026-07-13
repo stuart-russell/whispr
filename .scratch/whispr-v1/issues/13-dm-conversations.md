@@ -28,3 +28,4 @@ Enable direct message conversations. DMs are Echo Channels with `type: DM` and n
 
 - #08 (ChannelList — DMs rendered in the DM section)
 - #09 (MessagePanel — Messages rendered for DM Channels)
+- #19 (Reactive pipeline — DM events must flow reactively)

@@ -42,3 +42,4 @@ The status bar (a thin strip at the bottom of the window, or an inline banner) s
 ## Blocked by
 
 - #06 (MessageCache — settings persistence uses the cache)
+- #19 (Reactive pipeline — settings loaded into AppModel on startup, views react to changes)

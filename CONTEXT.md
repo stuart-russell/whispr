@@ -10,8 +10,17 @@ _Avoid_: Server, backend
 **Echo SDK**: The `echo-sdk` Rust crate — handles gRPC connection lifecycle, auth, event streaming, heartbeat management, and idiomatic access to all Echo services (Identity, Messaging, Presence, Stream, Storage, Search). Whispr never speaks raw gRPC.
 _Avoid_: Client library, gRPC wrapper
 
-**Echo Model**: Whispr's in-app state layer wrapping the SDK. Holds the session, caches guilds/channels/messages/personas/presence, and broadcasts state changes to views. The single source of truth for all Echo-derived state within the client.
-_Avoid_: Client state, store, cache
+**CoreModel**: The pure-Rust state layer in `whispr-core` (no GUI dependencies). Wraps the Echo SDK client, owns the SQLite cache and session store. Provides getters, setters, auth methods, and cache hydration. The single source of truth for all Echo-derived state. Fully testable without a window.
+_Avoid_: Echo Model (use CoreModel for the pure layer, AppModel for the gpui layer)
+
+**AppModel**: The gpui-aware reactive wrapper in the `whispr` crate. Wraps `CoreModel` in a gpui `Model<T>`, owns the Projection (cached state mirror), and handles event→state→emit pipeline. Views only interact with `AppModel`. Emits typed `ModelEvent` variants to trigger targeted re-renders.
+_Avoid_: View model, state store
+
+**Projection**: A lightweight mirror of `CoreModel`'s state cached inside `AppModel` — guilds, channels, messages, personas, presence as plain fields. Views read from the Projection (fast, no locks). `CoreModel` remains authoritative for writes. Kept in sync by `AppModel::update()`.
+_Avoid_: Cache, local state (use Projection for the reactive mirror)
+
+**ModelEvent**: A typed enum emitted by `AppModel` when state changes. Variants include `GuildsUpdated`, `MessagesUpdated { channel_id }`, `PresenceUpdated { identity_id }`, etc. Views subscribe to specific variants to avoid unnecessary re-renders.
+_Avoid_: State change notification, update event
 
 **Platform**: A target OS Whispr compiles and runs on natively — macOS (Metal), Linux (Vulkan), or Windows (DX12). All three are first-class; no platform is deferred.
 _Avoid_: Operating system, OS

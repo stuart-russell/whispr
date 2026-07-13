@@ -1,11 +1,13 @@
 mod app;
+mod app_model;
+mod event_handler;
 
 use app::WhisprApp;
 use echo_sdk::client::EchoClient;
 use gpui::*;
 use gpui_component::*;
 use std::sync::Arc;
-use whispr_core::model::EchoModel;
+use whispr_core::model::CoreModel;
 use whispr_core::session::{KeyringBackend, SessionStore};
 
 /// Real platform keychain backend wrapping the `keyring` crate.
@@ -52,7 +54,7 @@ fn main() {
             let client = EchoClient::builder()
                 .server_url("http://localhost:50051")
                 .build();
-            let model = Arc::new(EchoModel::new(client));
+            let model = Arc::new(CoreModel::new(client));
 
             (model, session_store)
         });

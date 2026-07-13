@@ -7787,6 +7787,7 @@ dependencies = [
 name = "whispr"
 version = "0.1.0"
 dependencies = [
+ "echo-proto",
  "echo-sdk",
  "gpui",
  "gpui-component",

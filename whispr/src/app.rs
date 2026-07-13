@@ -1,3 +1,5 @@
+use crate::app_model::AppModel;
+use crate::event_handler::{GuiBridgeEvent, GuiEventHandler};
 use gpui::{prelude::FluentBuilder, InteractiveElement as _, Size as GpuiSize, *};
 use gpui_component::{
     avatar::Avatar,
@@ -16,7 +18,7 @@ use gpui_component::{
     *,
 };
 use std::{collections::HashMap, rc::Rc, sync::Arc};
-use whispr_core::model::EchoModel;
+use whispr_core::event_loop::{EventLoop, EventLoopConfig};
 use whispr_core::session::SessionStore;
 
 // Catppuccin Mocha palette
@@ -31,7 +33,7 @@ const RED: u32 = 0xF38BA8;
 
 /// Root view.
 pub struct WhisprApp {
-    model: Arc<EchoModel>,
+    app_model: Entity<AppModel>,
     session_store: Arc<SessionStore>,
     // Login form state
     login_identifier_input: Entity<InputState>,
@@ -55,11 +57,13 @@ pub struct WhisprApp {
     // Quick switcher
     show_quick_switcher: bool,
     quick_switcher_input: Entity<InputState>,
+    // EventLoop
+    event_loop_started: bool,
 }
 
 impl WhisprApp {
     pub fn new(
-        model: Arc<EchoModel>,
+        model: Arc<whispr_core::model::CoreModel>,
         session_store: Arc<SessionStore>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -79,8 +83,13 @@ impl WhisprApp {
         let quick_switcher_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search channels..."));
 
-        // Send message on Enter (submit_on_enter means plain Enter emits PressEnter
-        // without inserting a newline; Shift+Enter inserts a newline).
+        // Create AppModel entity wrapping CoreModel
+        let app_model = cx.new(|_| AppModel::new(model));
+
+        // Re-render WhisprApp whenever AppModel changes
+        cx.observe(&app_model, |_, _entity, cx| cx.notify()).detach();
+
+        // Send message on Enter
         cx.subscribe_in(
             &composer_input,
             window,
@@ -93,7 +102,7 @@ impl WhisprApp {
         .detach();
 
         Self {
-            model,
+            app_model,
             session_store,
             login_identifier_input,
             password_input,
@@ -112,12 +121,14 @@ impl WhisprApp {
             jump_to_bottom: false,
             show_quick_switcher: false,
             quick_switcher_input,
+            event_loop_started: false,
         }
     }
 
     fn try_auto_restore(&mut self, cx: &mut Context<Self>) {
         let store = self.session_store.clone();
-        let model = self.model.clone();
+        let core = self.app_model.read(cx).core().clone();
+        let app_model = self.app_model.clone();
         cx.spawn(async move |this, cx| {
             let session = store.restore();
             let ok = match session {
@@ -125,11 +136,12 @@ impl WhisprApp {
                     let display_name = session.display_name.clone();
                     let token = session.token.clone();
                     let identity_id = session.identity_id.clone();
-                    model.restore_session(&token, &identity_id);
-                    match model.connect().await {
+                    core.restore_session(&token, &identity_id);
+                    match core.connect().await {
                         Ok(()) => {
                             this.update(cx, |this, cx| {
                                 this.last_display_name = Some(display_name);
+                                this.start_event_loop(cx);
                                 cx.notify();
                             })
                             .ok();
@@ -146,10 +158,43 @@ impl WhisprApp {
                 this.auto_restore_attempted = true;
                 if ok {
                     this.show_login = false;
+                    // Sync projection after login
+                    app_model.update(cx, |m, cx| m.re_sync_all(cx));
                 }
                 cx.notify();
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// Spawn the EventLoop and drain task after successful login/session restore.
+    fn start_event_loop(&mut self, cx: &mut Context<Self>) {
+        if self.event_loop_started {
+            return;
+        }
+        self.event_loop_started = true;
+
+        let app_model = self.app_model.clone();
+
+        let client_arc = self.app_model.read(cx).core().client().clone();
+        let (handler, mut rx) = GuiEventHandler::channel();
+        let event_loop = EventLoop::new_from_arc(client_arc, handler, EventLoopConfig::default());
+        event_loop.start();
+
+        // Drain events from the bridge channel into AppModel on the gpui thread
+        cx.spawn(async move |_this, cx| {
+            while let Some(bridge_event) = rx.recv().await {
+                match bridge_event {
+                    GuiBridgeEvent::GatewayEvent(e) => {
+                        cx.update_entity(&app_model, |m, cx| m.process_event(&e, cx));
+                    }
+                    GuiBridgeEvent::GatewayStatus(_status) => {
+                        // TODO: update connection status in AppModel
+                    }
+                    GuiBridgeEvent::Heartbeat => {}
+                }
+            }
         })
         .detach();
     }
@@ -362,8 +407,9 @@ impl WhisprApp {
         let login_identifier = self.login_identifier_input.read(cx).value().to_string();
         let password = self.password_input.read(cx).value().to_string();
         let is_registering = self.is_registering;
-        let model = self.model.clone();
+        let core = self.app_model.read(cx).core().clone();
         let store = self.session_store.clone();
+        let app_model = self.app_model.clone();
 
         self.is_loading = true;
         self.error_message = None;
@@ -371,25 +417,28 @@ impl WhisprApp {
 
         cx.spawn(async move |this, cx| {
             let result = if is_registering {
-                let reg = model.register(&login_identifier, &password).await;
+                let reg = core.register(&login_identifier, &password).await;
                 match reg {
-                    Ok(()) => model.login(&login_identifier, &password).await,
+                    Ok(()) => core.login(&login_identifier, &password).await,
                     Err(e) => Err(e),
                 }
             } else {
-                model.login(&login_identifier, &password).await
+                core.login(&login_identifier, &password).await
             };
 
             this.update(cx, |this, cx| {
                 match result {
                     Ok(()) => {
-                        if let Some(ref session) = this.model.session() {
+                        if let Some(ref session) = core.session() {
                             let _ = store.store(session);
                             this.last_display_name = Some(session.display_name.clone());
                         }
                         this.show_login = false;
                         this.is_loading = false;
                         this.error_message = None;
+                        // Start EventLoop and sync projection
+                        this.start_event_loop(cx);
+                        app_model.update(cx, |m, cx| m.re_sync_all(cx));
                     }
                     Err(e) => {
                         this.is_loading = false;
@@ -412,7 +461,8 @@ impl WhisprApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let channel_id = self.model.active_channel_id().unwrap_or_else(|| "general".into());
+        let channel_id = self.app_model.read(cx).active_channel_id()
+            .unwrap_or_else(|| "general".into());
         let channel_name = format!("#{channel_id}");
 
         // Update composer placeholder to reflect active channel
@@ -427,12 +477,9 @@ impl WhisprApp {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 // Escape: mark channel read
                 if event.keystroke.key.as_str() == "escape" {
-                    let channel_id = this
-                        .model
-                        .active_channel_id()
+                    let channel_id = this.app_model.read(cx).active_channel_id()
                         .unwrap_or_else(|| "general".into());
-                    this.model.mark_channel_read(&channel_id);
-                    cx.notify();
+                    this.app_model.update(cx, |m, _cx| m.core().mark_channel_read(&channel_id));
                 }
                 // Up: edit last message (only when composer is focused and empty)
                 if event.keystroke.key.as_str() == "up"
@@ -489,7 +536,7 @@ impl WhisprApp {
                             .size(px(220.0))
                             .size_range(px(150.)..px(350.))
                             .flex_none()
-                            .child(self.render_member_list())
+                            .child(self.render_member_list(cx))
                     )
             );
 
@@ -508,11 +555,9 @@ impl WhisprApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let channel_id = self
-            .model
-            .active_channel_id()
+        let channel_id = self.app_model.read(cx).active_channel_id()
             .unwrap_or_else(|| "general".into());
-        let messages = self.model.messages_for(&channel_id);
+        let messages = self.app_model.read(cx).messages_for(&channel_id);
 
         if messages.is_empty() {
             return div()
@@ -576,11 +621,9 @@ impl WhisprApp {
                     "message-list",
                     self.message_item_sizes.clone(),
                     move |this, visible_range, _window, _cx| {
-                        let ch_id = this
-                            .model
-                            .active_channel_id()
+                        let ch_id = this.app_model.read(_cx).active_channel_id()
                             .unwrap_or_else(|| "general".into());
-                        let msgs = this.model.messages_for(&ch_id);
+                        let msgs = this.app_model.read(_cx).messages_for(&ch_id);
 
                         visible_range
                             .map(|ix| {
@@ -721,20 +764,21 @@ impl WhisprApp {
         self.composer_input
             .update(cx, |state, cx| state.set_value("", window, cx));
 
+        // Get Arc<CoreModel> for the async SDK call
+        let core = self.app_model.read(cx).core().clone();
+
         // If editing, send edit; otherwise send new message
         if let Some(message_id) = self.editing_message_id.take() {
-            let model = self.model.clone();
             cx.spawn(async move |_this, _cx| {
-                let _ = model.edit_message(&message_id, &text).await;
+                let _ = core.edit_message(&message_id, &text).await;
             })
             .detach();
         } else {
-            let model = self.model.clone();
+            let app_model = self.app_model.clone();
             cx.spawn(async move |_this, _cx| {
-                let channel_id = model
-                    .active_channel_id()
+                let channel_id = app_model.read_with(_cx, |m, _| m.active_channel_id())
                     .unwrap_or_else(|| "general".into());
-                let _ = model.send_message(&channel_id, &text).await;
+                let _ = core.send_message(&channel_id, &text).await;
             })
             .detach();
         }
@@ -744,11 +788,9 @@ impl WhisprApp {
     /// Prefill the composer with the last message sent by the current user
     /// for editing. Triggered by the Up arrow key.
     fn edit_last_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let channel_id = self
-            .model
-            .active_channel_id()
+        let channel_id = self.app_model.read(cx).active_channel_id()
             .unwrap_or_else(|| "general".into());
-        if let Some((message_id, content)) = self.model.last_own_message(&channel_id) {
+        if let Some((message_id, content)) = self.app_model.read(cx).last_own_message(&channel_id) {
             self.editing_message_id = Some(message_id);
             self.composer_input
                 .update(cx, |state, cx| state.set_value(content, window, cx));
@@ -767,10 +809,10 @@ impl WhisprApp {
         let query = self.quick_switcher_input.read(cx).value().to_string();
 
         // Filter channels by query
-        let guild_id = self.model.active_guild_id();
+        let guild_id = self.app_model.read(cx).active_guild_id();
         let channels = guild_id
             .as_ref()
-            .map(|g| self.model.channels_for(g))
+            .map(|g| self.app_model.read(cx).channels_for(g))
             .unwrap_or_default();
         let filtered: Vec<_> = channels
             .iter()
@@ -831,14 +873,13 @@ impl WhisprApp {
                                     .on_click(move |_event, window, cx| {
                                         if let Some(view) = this.upgrade() {
                                             view.update(cx, |this, cx| {
-                                                this.model
-                                                    .set_active_channel(Some(ch_id.clone()));
+                                                this.app_model
+                                                    .update(cx, |m, cx| m.set_active_channel(Some(ch_id.clone()), cx));
                                                 this.show_quick_switcher = false;
                                                 // Clear search
                                                 this.quick_switcher_input.update(cx, |state, cx| {
                                                     state.set_value("", window, cx)
                                                 });
-                                                cx.notify();
                                             });
                                         }
                                     })
@@ -850,7 +891,7 @@ impl WhisprApp {
     // ── Panel helpers ───────────────────────────────────────────────
 
     fn render_guild_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let guilds = self.model.guilds();
+        let guilds = self.app_model.read(cx).guilds();
         let weak_self = cx.entity().downgrade();
         let is_empty = guilds.is_empty();
 
@@ -885,8 +926,7 @@ impl WhisprApp {
                         .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
                             if let Some(view) = this.upgrade() {
                                 view.update(cx, |this, cx| {
-                                    this.model.set_active_guild(Some(id.clone()));
-                                    cx.notify();
+                                    this.app_model.update(cx, |m, cx| m.set_active_guild(Some(id.clone()), cx));
                                 });
                             }
                         })
@@ -904,18 +944,18 @@ impl WhisprApp {
     }
 
     fn render_channel_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let guild_id = self.model.active_guild_id();
+        let guild_id = self.app_model.read(cx).active_guild_id();
         let channels = guild_id
             .as_ref()
-            .map(|g| self.model.channels_for(g))
+            .map(|g| self.app_model.read(cx).channels_for(g))
             .unwrap_or_default();
         let weak_self = cx.entity().downgrade();
 
         let guild_label = guild_id
             .as_deref()
             .map(|g| {
-                self.model
-                    .guilds()
+                self.app_model
+                    .read(cx).guilds()
                     .iter()
                     .find(|g2| g2.guild_id == g)
                     .map(|g2| g2.name.clone())
@@ -960,8 +1000,7 @@ impl WhisprApp {
                             .on_click(move |_event, _window, cx| {
                                 if let Some(view) = this.upgrade() {
                                     view.update(cx, |this, cx| {
-                                        this.model.set_active_channel(Some(ch_id.clone()));
-                                        cx.notify();
+                                        this.app_model.update(cx, |m, cx| m.set_active_channel(Some(ch_id.clone()), cx));
                                     });
                                 }
                             })
@@ -969,11 +1008,11 @@ impl WhisprApp {
             )
     }
 
-    fn render_member_list(&self) -> impl IntoElement {
-        let guild_id = self.model.active_guild_id();
+    fn render_member_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let guild_id = self.app_model.read(cx).active_guild_id();
         let personas = guild_id
             .as_ref()
-            .map(|g| self.model.personas_for(g))
+            .map(|g| self.app_model.read(cx).personas_for(g))
             .unwrap_or_default();
 
         div()
@@ -1001,7 +1040,7 @@ impl WhisprApp {
                     .px_2()
                     .children(personas.iter().map(|p| {
                         let name = p.display_name.clone();
-                        let presence = self.model.presence_of(&p.identity_id);
+                        let presence = self.app_model.read(cx).presence_of(&p.identity_id);
                         let badge_color = match presence {
                             Some(0) => gpui::green(),   // Online
                             Some(1) => gpui::yellow(),  // Idle
