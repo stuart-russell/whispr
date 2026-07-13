@@ -1,5 +1,6 @@
 use crate::app_model::{AppModel, ModelEvent};
 use crate::event_handler::{GuiBridgeEvent, GuiEventHandler};
+use echo_sdk::client::GatewayStatus;
 use gpui::{prelude::FluentBuilder, InteractiveElement as _, Size as GpuiSize, WindowAppearance, *};
 use gpui_component::{
     avatar::Avatar,
@@ -59,6 +60,8 @@ pub struct WhisprApp {
     recent_emojis: RecentEmojis,
     // Theme
     dark_mode: bool,
+    // Error state
+    send_error: Option<String>,
 }
 
 impl WhisprApp {
@@ -112,6 +115,20 @@ impl WhisprApp {
                 ModelEvent::DmChannelsUpdated => {
                     _cx.notify();
                 }
+                ModelEvent::ActiveGuildChanged => {
+                    // Persist last-selected guild
+                    let guild_id = this.app_model.read(_cx).active_guild_id();
+                    if let Some(cache) = this.app_model.read(_cx).core().cache() {
+                        let _ = cache.set_preference("last_guild_id", guild_id.as_deref().unwrap_or(""));
+                    }
+                }
+                ModelEvent::ActiveChannelChanged => {
+                    // Persist last-selected channel
+                    let channel_id = this.app_model.read(_cx).active_channel_id();
+                    if let Some(cache) = this.app_model.read(_cx).core().cache() {
+                        let _ = cache.set_preference("last_channel_id", channel_id.as_deref().unwrap_or(""));
+                    }
+                }
                 _ => {}
             }
         })
@@ -154,6 +171,7 @@ impl WhisprApp {
             window_focused: true,
             recent_emojis: RecentEmojis::new(20),
             dark_mode: false,
+            send_error: None,
         }
     }
 
@@ -206,6 +224,25 @@ impl WhisprApp {
                     this.show_login = false;
                     // Sync projection after login
                     app_model.update(cx, |m, cx| m.re_sync_all(cx));
+                    // Restore last-selected guild/channel from preferences
+                    if let Some(cache) = app_model.read(cx).core().cache() {
+                        let last_guild = cache.get_preference("last_guild_id").ok().flatten()
+                            .filter(|s| !s.is_empty());
+                        let last_channel = cache.get_preference("last_channel_id").ok().flatten()
+                            .filter(|s| !s.is_empty());
+                        if let Some(gid) = last_guild {
+                            let gid_clone = gid.clone();
+                            app_model.update(cx, |m, cx| {
+                                m.set_active_guild(Some(gid_clone), cx);
+                            });
+                        }
+                        if let Some(chid) = last_channel {
+                            let chid_clone = chid.clone();
+                            app_model.update(cx, |m, cx| {
+                                m.set_active_channel(Some(chid_clone), cx);
+                            });
+                        }
+                    }
                 }
                 cx.notify();
             })
@@ -240,8 +277,14 @@ impl WhisprApp {
                     GuiBridgeEvent::GatewayEvent(e) => {
                         cx.update_entity(&app_model, |m, cx| m.process_event(&e, cx));
                     }
-                    GuiBridgeEvent::GatewayStatus(_status) => {
-                        // TODO: update connection status in AppModel
+                    GuiBridgeEvent::GatewayStatus(status) => {
+                        let mapped = match status {
+                            GatewayStatus::Connected => crate::app_model::ConnectionStatus::Connected,
+                            GatewayStatus::Disconnected => crate::app_model::ConnectionStatus::Disconnected,
+                            GatewayStatus::Reconnecting { attempt } => crate::app_model::ConnectionStatus::Reconnecting { attempt },
+                            GatewayStatus::SessionExpired => crate::app_model::ConnectionStatus::SessionExpired,
+                        };
+                        cx.update_entity(&app_model, |m, cx| m.set_connection_status(mapped, cx));
                     }
                     GuiBridgeEvent::Heartbeat => {}
                 }
@@ -518,6 +561,25 @@ impl WhisprApp {
                         // Start EventLoop and sync projection
                         this.start_event_loop(cx);
                         app_model.update(cx, |m, cx| m.re_sync_all(cx));
+                        // Restore last-selected guild/channel from preferences
+                        if let Some(cache) = app_model.read(cx).core().cache() {
+                            let last_guild = cache.get_preference("last_guild_id").ok().flatten()
+                                .filter(|s| !s.is_empty());
+                            let last_channel = cache.get_preference("last_channel_id").ok().flatten()
+                                .filter(|s| !s.is_empty());
+                            if let Some(gid) = last_guild {
+                                let gid_clone = gid.clone();
+                                app_model.update(cx, |m, cx| {
+                                    m.set_active_guild(Some(gid_clone), cx);
+                                });
+                            }
+                            if let Some(chid) = last_channel {
+                                let chid_clone = chid.clone();
+                                app_model.update(cx, |m, cx| {
+                                    m.set_active_channel(Some(chid_clone), cx);
+                                });
+                            }
+                        }
                     }
                     Err(e) => {
                         this.is_loading = false;
@@ -552,6 +614,8 @@ impl WhisprApp {
 
         let layout = div()
             .size_full()
+            .flex()
+            .flex_col()
             .bg(cx.theme().colors.background)
             .text_color(cx.theme().colors.foreground)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -647,6 +711,7 @@ impl WhisprApp {
                 }
             }))
             .child(
+                div().flex_1().child(
                 h_resizable("main-layout")
                     .child(
                         resizable_panel()
@@ -682,7 +747,10 @@ impl WhisprApp {
                             .flex_none()
                             .child(self.render_member_list(cx))
                     )
-            );
+                )
+            )
+            .child(self.render_connection_status(cx))
+            .child(self.render_send_error(cx));
 
         // Quick switcher dialog overlay
         if self.show_quick_switcher {
@@ -980,31 +1048,42 @@ impl WhisprApp {
             return;
         }
 
-        // Clear the composer
-        self.composer_input
-            .update(cx, |state, cx| state.set_value("", window, cx));
+        // Clear error state from previous attempt
+        self.send_error = None;
 
         // Get Arc<CoreModel> for the async SDK call
         let core = self.app_model.read(cx).core().clone();
 
         // If editing, send edit; otherwise send new message
         if let Some(message_id) = self.editing_message_id.take() {
+            // Clear the composer for edit
+            self.composer_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
             let tokio_handle = self.tokio_handle.clone();
             cx.spawn(async move |_this, _cx| {
-                let _ = tokio::task::block_in_place(|| {
+                let result = tokio::task::block_in_place(|| {
                     tokio_handle.block_on(async { core.edit_message(&message_id, &text).await })
                 });
+                if let Err(e) = result {
+                    eprintln!("Edit message failed: {e}");
+                }
             })
             .detach();
         } else {
             let app_model = self.app_model.clone();
             let tokio_handle = self.tokio_handle.clone();
-            cx.spawn(async move |_this, _cx| {
-                let channel_id = app_model.read_with(_cx, |m, _| m.active_channel_id())
+            cx.spawn(async move |this, cx| {
+                let channel_id = app_model.read_with(cx, |m, _| m.active_channel_id())
                     .unwrap_or_else(|| "general".into());
-                let _ = tokio::task::block_in_place(|| {
+                let result = tokio::task::block_in_place(|| {
                     tokio_handle.block_on(async { core.send_message(&channel_id, &text).await })
                 });
+                if let Err(e) = result {
+                    this.update(cx, |this, cx| {
+                        this.send_error = Some(format!("Send failed — {e}: {text}"));
+                        cx.notify();
+                    }).ok();
+                }
             })
             .detach();
         }
@@ -1296,6 +1375,46 @@ impl WhisprApp {
                             })
                     }),
             )
+    }
+
+    fn render_connection_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::app_model::ConnectionStatus;
+        let status = self.app_model.read(cx).connection_status();
+        let (text, color) = match status {
+            ConnectionStatus::Disconnected => ("Disconnected".into(), cx.theme().colors.muted),
+            ConnectionStatus::Connecting => ("Connecting...".into(), cx.theme().colors.muted),
+            ConnectionStatus::Connected => ("Connected".into(), cx.theme().colors.muted),
+            ConnectionStatus::Reconnecting { attempt } => (
+                format!("Reconnecting (attempt {attempt})..."),
+                cx.theme().colors.secondary_foreground,
+            ),
+            ConnectionStatus::SessionExpired => (
+                "Session expired — please re-login".into(),
+                cx.theme().colors.danger,
+            ),
+        };
+        div()
+            .px_3()
+            .py_1()
+            .text_xs()
+            .border_t_1()
+            .border_color(cx.theme().colors.border)
+            .text_color(color)
+            .child(text)
+    }
+
+    fn render_send_error(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(ref error) = self.send_error {
+            div()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .bg(cx.theme().colors.danger)
+                .text_color(gpui::white())
+                .child(error.clone())
+        } else {
+            div()
+        }
     }
 
     fn render_member_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
