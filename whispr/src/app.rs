@@ -113,7 +113,7 @@ impl WhisprApp {
                     }
                 }
                 ModelEvent::DmChannelsUpdated => {
-                    _cx.notify();
+                    // Observe handler re-renders; no local state to update.
                 }
                 ModelEvent::ActiveGuildChanged => {
                     // Persist last-selected guild
@@ -134,12 +134,12 @@ impl WhisprApp {
         })
         .detach();
 
-        // Send message on Enter
+        // Send message on Enter (Shift+Enter inserts newline — handled by InputState)
         cx.subscribe_in(
             &composer_input,
             window,
             |this, _state, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
                     this.send_message(window, cx);
                 }
             },
@@ -231,20 +231,13 @@ impl WhisprApp {
                         let last_channel = cache.get_preference("last_channel_id").ok().flatten()
                             .filter(|s| !s.is_empty());
                         if let Some(gid) = last_guild {
-                            let gid_clone = gid.clone();
-                            app_model.update(cx, |m, cx| {
-                                m.set_active_guild(Some(gid_clone), cx);
-                            });
+                            this.switch_to_guild(gid, cx);
                         }
                         if let Some(chid) = last_channel {
-                            let chid_clone = chid.clone();
-                            app_model.update(cx, |m, cx| {
-                                m.set_active_channel(Some(chid_clone), cx);
-                            });
+                            this.switch_to_channel(chid, cx);
                         }
                     }
                 }
-                cx.notify();
             })
             .ok();
         })
@@ -568,16 +561,10 @@ impl WhisprApp {
                             let last_channel = cache.get_preference("last_channel_id").ok().flatten()
                                 .filter(|s| !s.is_empty());
                             if let Some(gid) = last_guild {
-                                let gid_clone = gid.clone();
-                                app_model.update(cx, |m, cx| {
-                                    m.set_active_guild(Some(gid_clone), cx);
-                                });
+                                this.switch_to_guild(gid, cx);
                             }
                             if let Some(chid) = last_channel {
-                                let chid_clone = chid.clone();
-                                app_model.update(cx, |m, cx| {
-                                    m.set_active_channel(Some(chid_clone), cx);
-                                });
+                                this.switch_to_channel(chid, cx);
                             }
                         }
                     }
@@ -672,15 +659,7 @@ impl WhisprApp {
                             }).unwrap_or(0)
                         };
                         let new_guild_id = guilds[next_idx].guild_id.clone();
-                        this.app_model.update(cx, |m, cx| {
-                            m.set_active_guild(Some(new_guild_id.clone()), cx);
-                            // Switch to first channel in the new guild
-                            let channels = m.channels_for(&new_guild_id);
-                            if let Some(first) = channels.first() {
-                                m.set_active_channel(Some(first.channel_id.clone()), cx);
-                            }
-                        });
-                        cx.notify();
+                        this.switch_to_guild(new_guild_id, cx);
                     }
                 }
                 // Ctrl+Tab / Ctrl+Shift+Tab: cycle channels within guild
@@ -702,10 +681,7 @@ impl WhisprApp {
                                 current_idx.map(|i| (i + 1) % channels.len()).unwrap_or(0)
                             };
                             let new_ch = channels[next_idx].channel_id.clone();
-                            this.app_model.update(cx, |m, cx| {
-                                m.set_active_channel(Some(new_ch), cx);
-                            });
-                            cx.notify();
+                            this.switch_to_channel(new_ch, cx);
                         }
                     }
                 }
@@ -1178,8 +1154,7 @@ impl WhisprApp {
                                     .on_click(move |_event, window, cx| {
                                         if let Some(view) = this.upgrade() {
                                             view.update(cx, |this, cx| {
-                                                this.app_model
-                                                    .update(cx, |m, cx| m.set_active_channel(Some(ch_id.clone()), cx));
+                                                this.switch_to_channel(ch_id.clone(), cx);
                                                 this.show_quick_switcher = false;
                                                 // Clear search
                                                 this.quick_switcher_input.update(cx, |state, cx| {
@@ -1231,7 +1206,7 @@ impl WhisprApp {
                         .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
                             if let Some(view) = this.upgrade() {
                                 view.update(cx, |this, cx| {
-                                    this.app_model.update(cx, |m, cx| m.set_active_guild(Some(id.clone()), cx));
+                                    this.switch_to_guild(id.clone(), cx);
                                 });
                             }
                         })
@@ -1309,7 +1284,7 @@ impl WhisprApp {
                                         .on_click(move |_event, _window, cx| {
                                             if let Some(view) = this.upgrade() {
                                                 view.update(cx, |this, cx| {
-                                                    this.app_model.update(cx, |m, cx| m.set_active_channel(Some(ch_id.clone()), cx));
+                                                    this.switch_to_channel(ch_id.clone(), cx);
                                                 });
                                             }
                                         })
@@ -1345,7 +1320,7 @@ impl WhisprApp {
                                         .on_click(move |_event, _window, cx| {
                                             if let Some(view) = this.upgrade() {
                                                 view.update(cx, |this, cx| {
-                                                    this.app_model.update(cx, |m, cx| m.set_active_channel(Some(ch_id.clone()), cx));
+                                                    this.switch_to_channel(ch_id.clone(), cx);
                                                 });
                                             }
                                         })
@@ -1719,8 +1694,6 @@ impl WhisprApp {
                 cx.notify();
             }).ok();
         }).detach();
-
-        cx.notify();
     }
 
     fn remove_reaction(
@@ -1746,8 +1719,46 @@ impl WhisprApp {
                 cx.notify();
             }).ok();
         }).detach();
+    }
 
-        cx.notify();
+    /// Switch to a channel: update active channel and load messages if needed.
+    fn switch_to_channel(&mut self, channel_id: String, cx: &mut Context<Self>) {
+        // Check if messages are already loaded for this channel
+        let needs_load = self.app_model.read(cx).messages_for(&channel_id).is_empty();
+        self.app_model.update(cx, |m, cx| {
+            m.set_active_channel(Some(channel_id.clone()), cx);
+        });
+        // Load messages if the channel had no cached messages
+        if needs_load {
+            let core = self.app_model.read(cx).core().clone();
+            let app_model = self.app_model.clone();
+            let tokio_handle = self.tokio_handle.clone();
+            let ch_id = channel_id;
+            cx.spawn(async move |_this, cx| {
+                let _ = tokio::task::block_in_place(|| {
+                    tokio_handle.block_on(async {
+                        core.load_messages_for_channel(&ch_id, 50).await
+                    })
+                });
+                cx.update_entity(&app_model, |m, cx| {
+                    m.sync_channel_messages(&ch_id, cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Switch to a guild and select its first channel.
+    fn switch_to_guild(&mut self, guild_id: String, cx: &mut Context<Self>) {
+        let first_channel = self.app_model.read(cx).channels_for(&guild_id)
+            .first()
+            .map(|ch| ch.channel_id.clone());
+        self.app_model.update(cx, |m, cx| {
+            m.set_active_guild(Some(guild_id), cx);
+        });
+        if let Some(ch_id) = first_channel {
+            self.switch_to_channel(ch_id, cx);
+        }
     }
 
     fn open_dm_with(&mut self, identity_id: String, cx: &mut Context<Self>) {
@@ -1763,8 +1774,8 @@ impl WhisprApp {
             let channel_id = channel.channel_id.clone();
             self.app_model.update(cx, |m, cx| {
                 m.refresh_dm_channels(cx);
-                m.set_active_channel(Some(channel_id), cx);
             });
+            self.switch_to_channel(channel_id, cx);
         }
     }
 }

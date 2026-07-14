@@ -1,6 +1,6 @@
 # 14 — Edit + delete messages
 
-Status: ready-for-human ✓ scaffolding-complete
+Status: ready-for-human ✓ completed
 
 ## Parent
 

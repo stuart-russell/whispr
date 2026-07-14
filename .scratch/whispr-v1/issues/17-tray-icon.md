@@ -1,6 +1,6 @@
 # 17 — Tray icon + platform window behavior
 
-Status: ready-for-human ✓ scaffolding-complete
+Status: ready-for-human ✓ deferred — requires new dependency (gpui-tray) + platform testing
 
 ## Parent
 

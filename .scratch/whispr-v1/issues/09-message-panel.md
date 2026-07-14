@@ -1,6 +1,6 @@
 # 09 — MessagePanel — send + receive + markdown
 
-Status: ready-for-human ✓ scaffolding-complete
+Status: ready-for-human ✓ completed
 
 ## Parent
 
@@ -18,16 +18,16 @@ Load Messages on Channel switch: call `EchoModel` to fetch Messages for the sele
 
 ## Acceptance criteria
 
-- [ ] VirtualList renders Messages for the active Channel
-- [ ] Each Message shows author name, timestamp, and markdown body
-- [ ] New Messages received via Gateway auto-scroll to bottom (when already at bottom)
-- [ ] "Jump to bottom" button appears when scrolled up and new Messages arrive
-- [ ] Composer sends Message on Enter, clears after send
-- [ ] Shift+Enter inserts newline in composer
-- [ ] Sending with empty composer is a no-op (no empty Messages)
-- [ ] Switching Channels loads that Channel's Messages
-- [ ] Messages render markdown: bold, italic, code blocks, lists
-- [ ] Deleted Messages show "[message deleted]" placeholder
+- [x] VirtualList renders Messages for the active Channel
+- [x] Each Message shows author name, timestamp (placeholder "now" — no proto timestamp field), and markdown body
+- [x] New Messages received via Gateway auto-scroll to bottom (when already at bottom)
+- [x] "Jump to bottom" button appears when scrolled up and new Messages arrive
+- [x] Composer sends Message on Enter, clears after send
+- [x] Shift+Enter inserts newline in composer
+- [x] Sending with empty composer is a no-op (no empty Messages)
+- [x] Switching Channels loads that Channel's Messages
+- [x] Messages render markdown: bold, italic, code blocks, lists
+- [x] Deleted Messages show "[message deleted]" placeholder
 
 ## Blocked by
 

@@ -20,9 +20,6 @@ pub struct CoreModel {
     personas: RefCell<HashMap<String, Vec<Persona>>>,
     presence: RefCell<HashMap<String, i32>>,
     reactions: RefCell<HashMap<String, Vec<Reaction>>>,
-    // TODO(Phase 5): Remove — moves to AppModel projection
-    active_guild_id: RefCell<Option<String>>,
-    active_channel_id: RefCell<Option<String>>,
 }
 
 impl CoreModel {
@@ -38,8 +35,6 @@ impl CoreModel {
             personas: RefCell::new(HashMap::new()),
             presence: RefCell::new(HashMap::new()),
             reactions: RefCell::new(HashMap::new()),
-            active_guild_id: RefCell::new(None),
-            active_channel_id: RefCell::new(None),
         }
     }
 
@@ -308,23 +303,6 @@ impl CoreModel {
         self.presence.borrow().get(identity_id).copied()
     }
 
-    // TODO(Phase 5): These move to AppModel — temporary backward compat
-    pub fn active_guild_id(&self) -> Option<String> {
-        self.active_guild_id.borrow().clone()
-    }
-
-    pub fn active_channel_id(&self) -> Option<String> {
-        self.active_channel_id.borrow().clone()
-    }
-
-    pub fn set_active_guild(&self, guild_id: Option<String>) {
-        *self.active_guild_id.borrow_mut() = guild_id;
-    }
-
-    pub fn set_active_channel(&self, channel_id: Option<String>) {
-        *self.active_channel_id.borrow_mut() = channel_id;
-    }
-
     // -- Auth --
 
     /// Register a new Account + Identity on the Echo Server.
@@ -457,6 +435,21 @@ impl CoreModel {
                 let mut reactions = self.reactions.borrow_mut();
                 if let Some(msg_reactions) = reactions.get_mut(&r.message_id) {
                     msg_reactions.retain(|rx| !(rx.persona_id == r.persona_id && rx.emoji == r.emoji));
+                }
+            }
+            EchoEvent::ChannelCreated(ch) => {
+                if ch.channel_type == "CHANNEL_TYPE_DM" {
+                    let channel = Channel {
+                        channel_id: ch.channel_id.clone(),
+                        guild_id: ch.guild_id.clone(),
+                        r#type: 1, // CHANNEL_TYPE_DM
+                        name: ch.name.clone(),
+                        topic: String::new(),
+                        parent_channel_id: ch.parent_channel_id.clone(),
+                        position: 0,
+                        is_archived: false,
+                    };
+                    self.add_dm_channel(channel);
                 }
             }
             _ => {}
@@ -807,8 +800,27 @@ mod tests {
     struct MockTransport {
         register_calls: AtomicU32,
         login_calls: AtomicU32,
+        send_message_calls: AtomicU32,
         /// Result to return from login: (session_token, identity_id, display_name)
         login_result: std::sync::Mutex<Result<(String, String, String), EchoError>>,
+        send_message_result: std::sync::Mutex<
+            Result<echo_proto::echo::messaging::v1::Message, EchoError>,
+        >,
+        edit_message_result: std::sync::Mutex<
+            Result<echo_proto::echo::messaging::v1::Message, EchoError>,
+        >,
+        list_guilds_result: std::sync::Mutex<
+            Result<(Vec<echo_proto::echo::messaging::v1::Guild>, Option<String>), EchoError>,
+        >,
+        list_channels_result: std::sync::Mutex<
+            Result<(Vec<echo_proto::echo::messaging::v1::Channel>, Option<String>), EchoError>,
+        >,
+        get_messages_result: std::sync::Mutex<
+            Result<(Vec<echo_proto::echo::messaging::v1::Message>, Option<String>), EchoError>,
+        >,
+        list_personas_result: std::sync::Mutex<
+            Result<(Vec<echo_proto::echo::messaging::v1::Persona>, Option<String>), EchoError>,
+        >,
     }
 
     impl MockTransport {
@@ -816,11 +828,24 @@ mod tests {
             Self {
                 register_calls: AtomicU32::new(0),
                 login_calls: AtomicU32::new(0),
+                send_message_calls: AtomicU32::new(0),
                 login_result: std::sync::Mutex::new(Ok((
                     "tok_test".into(),
                     "id_test".into(),
                     "Test User".into(),
                 ))),
+                send_message_result: std::sync::Mutex::new(Err(EchoError {
+                    code: "unimplemented".into(),
+                    message: "send_message not configured".into(),
+                })),
+                edit_message_result: std::sync::Mutex::new(Err(EchoError {
+                    code: "unimplemented".into(),
+                    message: "edit_message not configured".into(),
+                })),
+                list_guilds_result: std::sync::Mutex::new(Ok((vec![], None))),
+                list_channels_result: std::sync::Mutex::new(Ok((vec![], None))),
+                get_messages_result: std::sync::Mutex::new(Ok((vec![], None))),
+                list_personas_result: std::sync::Mutex::new(Ok((vec![], None))),
             }
         }
     }
@@ -864,13 +889,13 @@ mod tests {
             unimplemented!()
         }
         async fn list_guilds(&self, _: u32, _: Option<&str>) -> Result<(Vec<echo_proto::echo::messaging::v1::Guild>, Option<String>), EchoError> {
-            unimplemented!()
+            self.list_guilds_result.lock().unwrap().clone()
         }
         async fn create_channel(&self, _: &str, _: &str, _: i32) -> Result<echo_proto::echo::messaging::v1::Channel, EchoError> {
             unimplemented!()
         }
         async fn list_channels(&self, _: &str, _: u32, _: Option<&str>) -> Result<(Vec<echo_proto::echo::messaging::v1::Channel>, Option<String>), EchoError> {
-            unimplemented!()
+            self.list_channels_result.lock().unwrap().clone()
         }
         async fn open_dm(&self, identity_ids: &[String]) -> Result<echo_proto::echo::messaging::v1::Channel, EchoError> {
             Ok(echo_proto::echo::messaging::v1::Channel {
@@ -885,10 +910,11 @@ mod tests {
             })
         }
         async fn send_message(&self, _: &str, _: &str, _: &str, _: &[String]) -> Result<echo_proto::echo::messaging::v1::Message, EchoError> {
-            unimplemented!()
+            self.send_message_calls.fetch_add(1, Ordering::SeqCst);
+            self.send_message_result.lock().unwrap().clone()
         }
         async fn get_messages(&self, _: &str, _: u32, _: Option<&str>, _: i32) -> Result<(Vec<echo_proto::echo::messaging::v1::Message>, Option<String>), EchoError> {
-            unimplemented!()
+            self.get_messages_result.lock().unwrap().clone()
         }
         async fn set_status(&self, _: &str, _: i32) -> Result<echo_proto::echo::presence::v1::Presence, EchoError> {
             unimplemented!()
@@ -933,7 +959,7 @@ mod tests {
             unimplemented!()
         }
         async fn edit_message(&self, _: &str, _: &str, _: &str) -> Result<echo_proto::echo::messaging::v1::Message, EchoError> {
-            unimplemented!()
+            self.edit_message_result.lock().unwrap().clone()
         }
         async fn delete_message(&self, _: &str, _: &str) -> Result<(), EchoError> {
             Ok(())
@@ -975,7 +1001,7 @@ mod tests {
             unimplemented!()
         }
         async fn list_personas(&self, _: &str, _: u32, _: Option<&str>) -> Result<(Vec<echo_proto::echo::messaging::v1::Persona>, Option<String>), EchoError> {
-            unimplemented!()
+            self.list_personas_result.lock().unwrap().clone()
         }
         async fn list_join_requests(&self, _: &str, _: u32, _: Option<&str>) -> Result<(Vec<echo_proto::echo::messaging::v1::JoinRequest>, Option<String>), EchoError> {
             unimplemented!()
@@ -1633,5 +1659,432 @@ mod tests {
         let model = build_model(transport);
         let result = model.delete_message("nonexistent").await;
         assert!(result.is_ok());
+    }
+
+    // ── Helper for constructing test Messages ───────────────────────
+
+    fn make_msg(message_id: &str, channel_id: &str, content: &str) -> echo_proto::echo::messaging::v1::Message {
+        echo_proto::echo::messaging::v1::Message {
+            message_id: message_id.to_string(),
+            channel_id: channel_id.to_string(),
+            author_identity_id: "author1".to_string(),
+            content: content.to_string(),
+            attachments: vec![],
+            revision: 0,
+            deleted: false,
+        }
+    }
+
+    // ── apply_event: MessageCreated ─────────────────────────────────
+
+    #[test]
+    fn apply_event_message_created_adds_to_channel() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        let event = EchoEvent::MessageCreated(echo_proto::echo::gateway::v1::MessageCreated {
+            message_id: "m1".into(),
+            channel_id: "ch1".into(),
+            author_identity_id: "alice".into(),
+            author_display_name: "Alice".into(),
+            author_avatar_url: String::new(),
+            content: "Hello world".into(),
+            attachments: vec![],
+            revision: 1,
+        });
+        model.apply_event(&event);
+        let msgs = model.messages_for("ch1");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].message_id, "m1");
+        assert_eq!(msgs[0].content, "Hello world");
+    }
+
+    #[test]
+    fn apply_event_message_created_deduplicates() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        let event = EchoEvent::MessageCreated(echo_proto::echo::gateway::v1::MessageCreated {
+            message_id: "m1".into(),
+            channel_id: "ch1".into(),
+            author_identity_id: "alice".into(),
+            author_display_name: "Alice".into(),
+            author_avatar_url: String::new(),
+            content: "Hello".into(),
+            attachments: vec![],
+            revision: 1,
+        });
+        model.apply_event(&event);
+        model.apply_event(&event);
+        assert_eq!(model.messages_for("ch1").len(), 1);
+    }
+
+    #[test]
+    fn apply_event_message_created_separates_channels() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        model.apply_event(&EchoEvent::MessageCreated(
+            echo_proto::echo::gateway::v1::MessageCreated {
+                message_id: "m1".into(),
+                channel_id: "ch1".into(),
+                author_identity_id: "alice".into(),
+                author_display_name: "Alice".into(),
+                author_avatar_url: String::new(),
+                content: "to ch1".into(),
+                attachments: vec![],
+                revision: 1,
+            },
+        ));
+        model.apply_event(&EchoEvent::MessageCreated(
+            echo_proto::echo::gateway::v1::MessageCreated {
+                message_id: "m2".into(),
+                channel_id: "ch2".into(),
+                author_identity_id: "bob".into(),
+                author_display_name: "Bob".into(),
+                author_avatar_url: String::new(),
+                content: "to ch2".into(),
+                attachments: vec![],
+                revision: 1,
+            },
+        ));
+        assert_eq!(model.messages_for("ch1").len(), 1);
+        assert_eq!(model.messages_for("ch2").len(), 1);
+        assert_eq!(model.messages_for("ch1")[0].content, "to ch1");
+        assert_eq!(model.messages_for("ch2")[0].content, "to ch2");
+    }
+
+    // ── apply_event: MessageEdited ──────────────────────────────────
+
+    #[test]
+    fn apply_event_message_edited_updates_content() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        // Seed a message
+        model.apply_event(&EchoEvent::MessageCreated(
+            echo_proto::echo::gateway::v1::MessageCreated {
+                message_id: "m1".into(),
+                channel_id: "ch1".into(),
+                author_identity_id: "alice".into(),
+                author_display_name: "Alice".into(),
+                author_avatar_url: String::new(),
+                content: "old content".into(),
+                attachments: vec![],
+                revision: 0,
+            },
+        ));
+        // Edit it
+        model.apply_event(&EchoEvent::MessageEdited(
+            echo_proto::echo::gateway::v1::MessageEdited {
+                message_id: "m1".into(),
+                channel_id: "ch1".into(),
+                content: "new content".into(),
+                revision: 2,
+                attachments: vec![],
+            },
+        ));
+        let msgs = model.messages_for("ch1");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, "new content");
+        assert_eq!(msgs[0].revision, 2);
+    }
+
+    #[test]
+    fn apply_event_message_edited_noop_for_unknown_id() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        model.apply_event(&EchoEvent::MessageEdited(
+            echo_proto::echo::gateway::v1::MessageEdited {
+                message_id: "nonexistent".into(),
+                channel_id: "ch1".into(),
+                content: "updated".into(),
+                revision: 1,
+                attachments: vec![],
+            },
+        ));
+        // No panic, no messages created
+        assert!(model.messages_for("ch1").is_empty());
+    }
+
+    // ── apply_event: MessageDeleted ─────────────────────────────────
+
+    #[test]
+    fn apply_event_message_deleted_marks_deleted() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        // Seed a message
+        model.apply_event(&EchoEvent::MessageCreated(
+            echo_proto::echo::gateway::v1::MessageCreated {
+                message_id: "m1".into(),
+                channel_id: "ch1".into(),
+                author_identity_id: "alice".into(),
+                author_display_name: "Alice".into(),
+                author_avatar_url: String::new(),
+                content: "goodbye".into(),
+                attachments: vec![],
+                revision: 0,
+            },
+        ));
+        // Delete it
+        model.apply_event(&EchoEvent::MessageDeleted(
+            echo_proto::echo::gateway::v1::MessageDeleted {
+                message_id: "m1".into(),
+                channel_id: "ch1".into(),
+            },
+        ));
+        let msgs = model.messages_for("ch1");
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].deleted);
+        assert!(msgs[0].content.is_empty());
+    }
+
+    #[test]
+    fn apply_event_message_deleted_noop_for_unknown_id() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        model.apply_event(&EchoEvent::MessageDeleted(
+            echo_proto::echo::gateway::v1::MessageDeleted {
+                message_id: "nonexistent".into(),
+                channel_id: "ch1".into(),
+            },
+        ));
+        assert!(model.messages_for("ch1").is_empty());
+    }
+
+    // ── apply_event: PresenceUpdated ────────────────────────────────
+
+    #[test]
+    fn apply_event_presence_updated_stores_status() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        model.apply_event(&EchoEvent::PresenceUpdated(
+            echo_proto::echo::gateway::v1::PresenceUpdated {
+                identity_id: "alice".into(),
+                status: 2, // DND
+                activity: None,
+            },
+        ));
+        assert_eq!(model.presence_of("alice"), Some(2));
+    }
+
+    #[test]
+    fn apply_event_presence_updated_overwrites() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        model.apply_event(&EchoEvent::PresenceUpdated(
+            echo_proto::echo::gateway::v1::PresenceUpdated {
+                identity_id: "alice".into(),
+                status: 1,
+                activity: None,
+            },
+        ));
+        assert_eq!(model.presence_of("alice"), Some(1));
+        model.apply_event(&EchoEvent::PresenceUpdated(
+            echo_proto::echo::gateway::v1::PresenceUpdated {
+                identity_id: "alice".into(),
+                status: 3,
+                activity: None,
+            },
+        ));
+        assert_eq!(model.presence_of("alice"), Some(3));
+    }
+
+    // ── apply_event: ChannelCreated (DM) ────────────────────────────
+
+    #[test]
+    fn apply_event_channel_created_dm_adds_to_dm_list() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        model.apply_event(&EchoEvent::ChannelCreated(
+            echo_proto::echo::gateway::v1::ChannelCreated {
+                channel_id: "dm-1".into(),
+                guild_id: String::new(),
+                channel_type: "CHANNEL_TYPE_DM".into(),
+                name: "DM with Alice".into(),
+                parent_channel_id: None,
+            },
+        ));
+        let dms = model.dm_channels();
+        assert_eq!(dms.len(), 1);
+        assert_eq!(dms[0].channel_id, "dm-1");
+        assert_eq!(dms[0].r#type, 1);
+    }
+
+    #[test]
+    fn apply_event_channel_created_non_dm_ignored() {
+        let transport = MockTransport::new();
+        let model = build_model(transport);
+        model.apply_event(&EchoEvent::ChannelCreated(
+            echo_proto::echo::gateway::v1::ChannelCreated {
+                channel_id: "ch-new".into(),
+                guild_id: "g1".into(),
+                channel_type: "CHANNEL_TYPE_TEXT".into(),
+                name: "new-channel".into(),
+                parent_channel_id: None,
+            },
+        ));
+        assert!(model.dm_channels().is_empty());
+    }
+
+    // ── async: send_message ─────────────────────────────────────────
+
+    #[tokio::test]
+    async fn send_message_appends_to_local_state() {
+        let transport = MockTransport::new();
+        *transport.send_message_result.lock().unwrap() = Ok(make_msg("m1", "ch1", "hi"));
+        let model = build_model(transport);
+        // Login to set identity_id for the message
+        model.login("alice", "hunter2").await.unwrap();
+
+        model.send_message("ch1", "hi").await.unwrap();
+        let msgs = model.messages_for("ch1");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].message_id, "m1");
+        assert_eq!(msgs[0].content, "hi");
+    }
+
+    #[tokio::test]
+    async fn send_message_dispatches_to_sdk() {
+        let transport = MockTransport::new();
+        *transport.send_message_result.lock().unwrap() = Ok(make_msg("m1", "ch1", "hi"));
+        let model = build_model(transport);
+        model.login("alice", "hunter2").await.unwrap();
+
+        model.send_message("ch1", "hi").await.unwrap();
+        // Message present in state proves send_message was dispatched to the mock
+        assert!(!model.messages_for("ch1").is_empty());
+    }
+
+    // ── async: edit_message ─────────────────────────────────────────
+
+    #[tokio::test]
+    async fn edit_message_updates_local_content() {
+        let transport = MockTransport::new();
+        *transport.edit_message_result.lock().unwrap() =
+            Ok(make_msg("m1", "ch1", "updated"));
+        let model = build_model(transport);
+        model.login("alice", "hunter2").await.unwrap();
+        // Seed a message
+        {
+            let mut msgs = model.messages.borrow_mut();
+            let channel_msgs = msgs.entry("ch1".into()).or_default();
+            channel_msgs.push(make_msg("m1", "ch1", "old"));
+        }
+
+        model.edit_message("m1", "updated").await.unwrap();
+        let msgs = model.messages_for("ch1");
+        assert_eq!(msgs[0].content, "updated");
+    }
+
+    // ── async: load_guilds ──────────────────────────────────────────
+
+    #[tokio::test]
+    async fn load_guilds_populates_from_server() {
+        let transport = MockTransport::new();
+        let test_guild = echo_proto::echo::messaging::v1::Guild {
+            guild_id: "g1".into(),
+            name: "Test Guild".into(),
+            description: String::new(),
+            icon_url: String::new(),
+            owner_identity_id: "owner1".into(),
+            join_policy: 0,
+            max_thread_depth: 3,
+            max_message_length: 4000,
+            max_file_size_bytes: 8_388_608,
+            moderation_mode: 0,
+        };
+        *transport.list_guilds_result.lock().unwrap() =
+            Ok((vec![test_guild], None));
+        let model = build_model(transport);
+
+        model.load_guilds().await.unwrap();
+        let guilds = model.guilds();
+        assert_eq!(guilds.len(), 1);
+        assert_eq!(guilds[0].guild_id, "g1");
+        assert_eq!(guilds[0].name, "Test Guild");
+    }
+
+    #[tokio::test]
+    async fn load_guilds_falls_back_to_cache() {
+        let transport = MockTransport::new();
+        *transport.list_guilds_result.lock().unwrap() = Err(EchoError {
+            code: "unavailable".into(),
+            message: "server down".into(),
+        });
+        let mut model = build_model(transport);
+
+        // Set up cache with test data
+        let cache = MessageCache::open_in_memory().unwrap();
+        let cached_guild = echo_proto::echo::messaging::v1::Guild {
+            guild_id: "g_cached".into(),
+            name: "Cached Guild".into(),
+            description: String::new(),
+            icon_url: String::new(),
+            owner_identity_id: "owner1".into(),
+            join_policy: 0,
+            max_thread_depth: 3,
+            max_message_length: 4000,
+            max_file_size_bytes: 8_388_608,
+            moderation_mode: 0,
+        };
+        cache.upsert_guild(&cached_guild).unwrap();
+        model.set_cache(cache);
+
+        model.load_guilds().await.unwrap();
+        let guilds = model.guilds();
+        assert_eq!(guilds.len(), 1);
+        assert_eq!(guilds[0].guild_id, "g_cached");
+    }
+
+    // ── hydrate_from_cache ──────────────────────────────────────────
+
+    #[test]
+    fn hydrate_from_cache_loads_guilds_channels_personas() {
+        let transport = MockTransport::new();
+        let mut model = build_model(transport);
+
+        let cache = MessageCache::open_in_memory().unwrap();
+        let guild = echo_proto::echo::messaging::v1::Guild {
+            guild_id: "g1".into(),
+            name: "Test Guild".into(),
+            description: String::new(),
+            icon_url: String::new(),
+            owner_identity_id: "owner1".into(),
+            join_policy: 0,
+            max_thread_depth: 3,
+            max_message_length: 4000,
+            max_file_size_bytes: 8_388_608,
+            moderation_mode: 0,
+        };
+        cache.upsert_guild(&guild).unwrap();
+
+        let channel = echo_proto::echo::messaging::v1::Channel {
+            channel_id: "ch1".into(),
+            guild_id: "g1".into(),
+            r#type: 0,
+            name: "general".into(),
+            topic: String::new(),
+            parent_channel_id: None,
+            position: 0,
+            is_archived: false,
+        };
+        cache.upsert_channel(&channel, "g1").unwrap();
+
+        let persona = echo_proto::echo::messaging::v1::Persona {
+            identity_id: "p1".into(),
+            guild_id: "g1".into(),
+            display_name: "Alice".into(),
+            avatar_url: String::new(),
+            role_ids: vec![],
+            active: true,
+        };
+        cache.upsert_persona(&persona, "g1").unwrap();
+
+        model.set_cache(cache);
+        let hydration = model.hydrate_from_cache().unwrap();
+
+        assert_eq!(hydration.guilds.len(), 1);
+        assert_eq!(hydration.guilds[0].guild_id, "g1");
+        assert_eq!(hydration.channels.len(), 1);
+        assert_eq!(hydration.channels[0].1.len(), 1);
+        assert_eq!(hydration.personas.len(), 1);
+        assert_eq!(hydration.personas[0].1.len(), 1);
     }
 }

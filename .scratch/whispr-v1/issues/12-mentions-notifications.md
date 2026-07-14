@@ -1,6 +1,6 @@
 # 12 — Mention rendering + desktop notifications
 
-Status: ready-for-human ✓ scaffolding-complete
+Status: ready-for-human ✓ completed
 
 ## Parent
 

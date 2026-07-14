@@ -1,6 +1,6 @@
 # 19 — Reactive pipeline (CoreModel + AppModel + EventLoop wiring)
 
-Status: ready-for-agent
+Status: ready-for-agent ✓ completed
 
 ## Parent
 
@@ -67,17 +67,17 @@ Replace all 15 `cx.notify()` calls with typed `cx.emit(ModelEvent::...)` inside 
 
 ## Acceptance criteria
 
-- [ ] CoreModel has no RwLock fields, no `apply_event()`, no active guild/channel state
-- [ ] CoreModel compiles and all existing tests pass
-- [ ] AppModel implements gpui `Entity`, owns CoreModel + Projection
-- [ ] `ModelEvent` enum covers all state change types
-- [ ] `AppModel::update()` applies event → syncs projection → emits typed event
-- [ ] `GuiEventHandler` implements `EventHandler` trait, bridges async→gpui
-- [ ] EventLoop spawns at startup after login, events flow to AppModel
-- [ ] All views read from AppModel Projection, not CoreModel directly
-- [ ] No `cx.notify()` calls for model-driven state (only local UI toggles)
-- [ ] Gateway events (MessageCreated, PresenceUpdated) trigger reactive re-renders
-- [ ] All existing tests pass; new tests for AppModel update/emit logic
+- [x] CoreModel has no RwLock fields, no `apply_event()`, no active guild/channel state
+- [x] CoreModel compiles and all existing tests pass
+- [x] AppModel implements gpui `Entity`, owns CoreModel + Projection
+- [x] `ModelEvent` enum covers all state change types
+- [x] `AppModel::update()` applies event → syncs projection → emits typed event
+- [x] `GuiEventHandler` implements `EventHandler` trait, bridges async→gpui
+- [x] EventLoop spawns at startup after login, events flow to AppModel
+- [x] All views read from AppModel Projection, not CoreModel directly
+- [x] No `cx.notify()` calls for model-driven state (only local UI toggles)
+- [x] Gateway events (MessageCreated, PresenceUpdated) trigger reactive re-renders
+- [x] All existing tests pass; new tests for AppModel update/emit logic
 
 ## Blocked by
 

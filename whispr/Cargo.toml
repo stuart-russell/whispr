@@ -18,11 +18,13 @@ keyring = "3"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 notify-rust = "4"
 
+[dev-dependencies]
+async-trait = "0.1"
+
 # Platform-specific dependencies for the GPUI application entry point.
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit", "runtime_shaders"] }
-
 

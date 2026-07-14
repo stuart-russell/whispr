@@ -1,6 +1,6 @@
 # 10 — Member list + presence indicators
 
-Status: ready-for-human ✓ scaffolding-complete
+Status: ready-for-human ✓ completed
 
 ## Parent
 
